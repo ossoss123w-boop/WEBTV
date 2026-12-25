@@ -70,6 +70,14 @@ interface StreamStats {
   route: string;
 }
 
+interface CandidateSummary {
+  total: number;
+  ipv4: number;
+  mdns: number;
+  srflx: number;
+  relay: number;
+}
+
 declare global {
   interface Window {
     Peer?: PeerConstructor;
@@ -168,6 +176,50 @@ type TvStatus = 'loading' | 'ready' | 'receiving' | 'error';
 type PcStatus = 'idle' | 'connecting' | 'retrying' | 'sharing' | 'error';
 type MobileTab = 'receive' | 'share';
 type IceMode = 'all' | 'relay';
+
+function emptySummary(): CandidateSummary {
+  return { total: 0, ipv4: 0, mdns: 0, srflx: 0, relay: 0 };
+}
+
+function addCandidateLine(summary: CandidateSummary, rawLine: string): void {
+  const line = rawLine.trim();
+  if (!line.startsWith('candidate:') && !line.startsWith('a=candidate:')) return;
+  summary.total += 1;
+  const parts = line.split(/\s+/);
+  const address = parts[4] || '';
+  const typIdx = parts.indexOf('typ');
+  const typ = typIdx >= 0 ? parts[typIdx + 1] : '';
+  if (/\.local$/i.test(address)) summary.mdns += 1;
+  else if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(address)) summary.ipv4 += 1;
+  if (typ === 'srflx') summary.srflx += 1;
+  if (typ === 'relay') summary.relay += 1;
+}
+
+function summarizeSdpCandidates(sdp?: string | null): CandidateSummary {
+  const summary = emptySummary();
+  if (!sdp) return summary;
+  const lines = sdp.split(/\r?\n/);
+  for (const line of lines) {
+    if (line.startsWith('a=candidate:')) {
+      addCandidateLine(summary, line);
+    }
+  }
+  return summary;
+}
+
+function pickSummary(a: CandidateSummary, b: CandidateSummary): CandidateSummary {
+  return a.total >= b.total ? a : b;
+}
+
+function formatSummary(s: CandidateSummary): string {
+  return `${s.total} (IPv4:${s.ipv4} .local:${s.mdns} srflx:${s.srflx} relay:${s.relay})`;
+}
+
+function buildIceDiag(pc: RTCPeerConnection, localEvents: CandidateSummary): string {
+  const local = pickSummary(summarizeSdpCandidates(pc.localDescription?.sdp), localEvents);
+  const remote = summarizeSdpCandidates(pc.remoteDescription?.sdp);
+  return `ICE:${pc.iceConnectionState} | local:${formatSummary(local)} | remoto:${formatSummary(remote)}`;
+}
 
 function generateSixDigitCode(): string {
   return String(Math.floor(100000 + Math.random() * 900000));
@@ -416,6 +468,7 @@ export function App() {
   const [tvStatus, setTvStatus] = useState<TvStatus>('loading');
   const [tvError, setTvError] = useState<string>('');
   const [tvDiag, setTvDiag] = useState<string>('Iniciando receptor...');
+  const [hasVideoFrame, setHasVideoFrame] = useState<boolean>(false);
   const [tvRetry, setTvRetry] = useState<number>(0);
   const [linkCopied, setLinkCopied] = useState<boolean>(false);
   const [isMuted, setIsMuted] = useState<boolean>(true);
@@ -431,11 +484,14 @@ export function App() {
   const [includeAudio, setIncludeAudio] = useState<boolean>(false);
   const [pcStatus, setPcStatus] = useState<PcStatus>('idle');
   const [pcError, setPcError] = useState<string>('');
+  const [pcDiag, setPcDiag] = useState<string>('');
   const [pcRoute, setPcRoute] = useState<string>('');
+  const [ipUnlockMsg, setIpUnlockMsg] = useState<string>('');
 
   const tvPeerRef = useRef<PeerInstance | null>(null);
   const tvCallRef = useRef<PeerMediaConnection | null>(null);
   const tvConnRef = useRef<PeerDataConnection | null>(null);
+  const tvCallFailedRef = useRef<boolean>(false);
   const remoteStreamRef = useRef<MediaStream | null>(null);
   const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
 
@@ -462,7 +518,7 @@ export function App() {
   }, []);
 
   const clearTvSession = useCallback(
-    (notifyPc = false, diagMessage = 'Esperando conexión del ordenador...') => {
+    (notifyPc = false, diagMessage?: string) => {
       if (notifyPc && tvConnRef.current) {
         try {
           tvConnRef.current.send({ type: 'tv-closed' });
@@ -470,20 +526,22 @@ export function App() {
           // Ignorar
         }
       }
-      if (tvCallRef.current) {
-        tvCallRef.current.close();
-        tvCallRef.current = null;
-      }
-      if (tvConnRef.current) {
-        tvConnRef.current.close();
-        tvConnRef.current = null;
-      }
+      const oldCall = tvCallRef.current;
+      const oldConn = tvConnRef.current;
+      tvCallRef.current = null;
+      tvConnRef.current = null;
+      if (oldCall) oldCall.close();
+      if (oldConn) oldConn.close();
+
       remoteStreamRef.current = null;
       if (videoRef.current) {
         videoRef.current.srcObject = null;
       }
+      setHasVideoFrame(false);
       setStats(null);
-      setTvDiag(diagMessage);
+      if (diagMessage) {
+        setTvDiag(diagMessage);
+      }
       releaseWakeLock();
       if (document.fullscreenElement) {
         document.exitFullscreen().catch(() => {});
@@ -493,7 +551,7 @@ export function App() {
     [releaseWakeLock],
   );
 
-  const stopSharing = useCallback((notifyTv = true) => {
+  const stopSharing = useCallback((notifyTv = true, keepError = false) => {
     if (pcRetryTimerRef.current !== null) {
       window.clearTimeout(pcRetryTimerRef.current);
       pcRetryTimerRef.current = null;
@@ -544,8 +602,10 @@ export function App() {
       );
     }
 
-    setPcStatus('idle');
-    setPcError('');
+    if (!keepError) {
+      setPcStatus('idle');
+      setPcError('');
+    }
     setPcRoute('');
   }, []);
 
@@ -558,6 +618,7 @@ export function App() {
     setTvStatus('loading');
     setTvError('');
     setTvCode('');
+    setHasVideoFrame(false);
     setTvDiag('Conectando al servidor de códigos...');
 
     const initTvPeer = async () => {
@@ -579,13 +640,12 @@ export function App() {
             }
             if (track.kind === 'video') {
               track.onended = () => {
-                if (tvCallRef.current === call) {
+                if (tvCallRef.current === call && !tvCallFailedRef.current) {
                   clearTvSession(false, 'Transmisión finalizada desde el ordenador.');
                 }
               };
             }
           });
-          setTvDiag('Vídeo recibido. Reproduciendo...');
           setTvStatus('receiving');
           if (videoRef.current && videoRef.current.srcObject !== target) {
             videoRef.current.srcObject = target;
@@ -596,7 +656,6 @@ export function App() {
         const createWithCode = () => {
           if (cancelled) return;
           const candidateCode = generateSixDigitCode();
-          // Sin iceCandidatePoolSize para máxima compatibilidad en navegadores Smart TV
           const peer = new PeerCtor(PEER_PREFIX + candidateCode, {
             config: { iceServers },
           });
@@ -625,7 +684,11 @@ export function App() {
                 'type' in data &&
                 (data as { type: unknown }).type === 'stop'
               ) {
-                clearTvSession(false, 'Transmisión detenida.');
+                if (!tvCallFailedRef.current) {
+                  clearTvSession(false, 'Transmisión detenida desde el ordenador.');
+                } else {
+                  clearTvSession(false);
+                }
               }
             });
             conn.on('close', () => {
@@ -640,11 +703,12 @@ export function App() {
               tvCallRef.current.close();
             }
             tvCallRef.current = call;
+            tvCallFailedRef.current = false;
             remoteStreamRef.current = null;
+            setHasVideoFrame(false);
             setIsMuted(true);
             setTvDiag('Llamada recibida · negociando ICE...');
 
-            // Respuesta limpia sin modificar SDP para evitar bloqueos en Smart TV
             call.answer();
 
             call.on('stream', (stream) => {
@@ -653,31 +717,29 @@ export function App() {
 
             const pc = call.peerConnection;
             if (pc) {
-              let candCount = 0;
-              let ipv4Count = 0;
+              const localEvents = emptySummary();
+              const refreshDiag = (prefix?: string) => {
+                if (tvCallRef.current !== call) return;
+                const d = buildIceDiag(pc, localEvents);
+                setTvDiag(prefix ? `${prefix} | ${d}` : d);
+              };
 
               pc.addEventListener('icecandidate', (ev) => {
                 if (tvCallRef.current !== call || !ev.candidate) return;
-                candCount += 1;
-                if (/\b\d{1,3}(\.\d{1,3}){3}\b/.test(ev.candidate.candidate)) {
-                  ipv4Count += 1;
-                }
-                setTvDiag(
-                  `ICE: ${pc.iceConnectionState} · cand: ${candCount} (IPv4: ${ipv4Count})`,
-                );
+                addCandidateLine(localEvents, ev.candidate.candidate);
+                refreshDiag();
               });
 
               pc.addEventListener('iceconnectionstatechange', () => {
                 if (tvCallRef.current !== call) return;
-                setTvDiag(
-                  `ICE: ${pc.iceConnectionState} · cand: ${candCount} (IPv4: ${ipv4Count})`,
-                );
-                if (pc.iceConnectionState === 'failed') {
-                  clearTvSession(
-                    false,
-                    `Fallo ICE en TV (cand: ${candCount}, IPv4: ${ipv4Count}). El navegador o red bloqueó P2P.`,
-                  );
+                const state = pc.iceConnectionState;
+                if (state === 'failed') {
+                  tvCallFailedRef.current = true;
+                  const finalDiag = `FALLO ICE | ${buildIceDiag(pc, localEvents)}`;
+                  clearTvSession(false, finalDiag);
+                  return;
                 }
+                refreshDiag();
               });
 
               pc.addEventListener('track', (ev) => {
@@ -686,29 +748,36 @@ export function App() {
                 } else if (ev.track) {
                   attachRemoteStream(new MediaStream([ev.track]), call);
                 }
+                refreshDiag('Pista recibida');
               });
 
               pc.addEventListener('connectionstatechange', () => {
-                if (
-                  tvCallRef.current === call &&
-                  (pc.connectionState === 'failed' || pc.connectionState === 'closed')
-                ) {
-                  clearTvSession(
-                    false,
-                    `Conexión cerrada/fallida (${pc.connectionState}, IPv4: ${ipv4Count}).`,
-                  );
+                if (tvCallRef.current !== call) return;
+                if (pc.connectionState === 'failed') {
+                  tvCallFailedRef.current = true;
+                  const finalDiag = `CONEXION FALLIDA | ${buildIceDiag(pc, localEvents)}`;
+                  clearTvSession(false, finalDiag);
+                } else if (pc.connectionState === 'closed' && !tvCallFailedRef.current) {
+                  clearTvSession(false, `Conexión cerrada | ${buildIceDiag(pc, localEvents)}`);
+                } else {
+                  refreshDiag();
                 }
               });
             }
 
             call.on('close', () => {
               if (tvCallRef.current === call) {
-                clearTvSession(false, 'Llamada cerrada.');
+                if (tvCallFailedRef.current) {
+                  clearTvSession(false);
+                } else {
+                  clearTvSession(false, 'El ordenador cerró la llamada antes de conectar.');
+                }
               }
             });
 
             call.on('error', (err) => {
               if (tvCallRef.current === call) {
+                tvCallFailedRef.current = true;
                 clearTvSession(false, `Error en llamada: ${err.type || 'desconocido'}`);
               }
             });
@@ -837,6 +906,10 @@ export function App() {
           }
         });
 
+        if (width > 0 && height > 0) {
+          setHasVideoFrame(true);
+        }
+
         setStats({
           width,
           height,
@@ -897,6 +970,20 @@ export function App() {
     }
   };
 
+  const handleUnlockLocalIp = async () => {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setIpUnlockMsg('Este navegador no permite desbloquear la IP local.');
+      return;
+    }
+    try {
+      const tempStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      tempStream.getTracks().forEach((t) => t.stop());
+      setIpUnlockMsg('IP local desbloqueada en esta pestaña (micro apagado). Pulsa Compartir pantalla ahora.');
+    } catch {
+      setIpUnlockMsg('Permiso denegado: Chrome seguirá ocultando la IP local como .local.');
+    }
+  };
+
   const handleStartSharing = async () => {
     const cleanCode = inputCode.replace(/\D/g, '');
     if (cleanCode.length !== 6) {
@@ -915,6 +1002,7 @@ export function App() {
 
     stopSharing(false);
     setPcError('');
+    setPcDiag('');
     setPcRoute('');
 
     let stream: MediaStream;
@@ -969,6 +1057,7 @@ export function App() {
 
     localStreamRef.current = stream;
     setPcStatus('connecting');
+    setPcDiag('Abriendo conexión de señalización...');
 
     let PeerCtor: PeerConstructor;
     try {
@@ -1004,6 +1093,8 @@ export function App() {
 
       let connected = false;
       let switchingToRelay = false;
+      const localEvents = emptySummary();
+      let activePc: RTCPeerConnection | null = null;
 
       const clearWatchdog = () => {
         if (pcRetryTimerRef.current !== null) {
@@ -1045,7 +1136,10 @@ export function App() {
           return;
         }
 
-        stopSharing(false);
+        if (activePc) {
+          setPcDiag(buildIceDiag(activePc, localEvents));
+        }
+        stopSharing(false, true);
         setPcStatus('error');
         setPcError(reasonMessage);
       };
@@ -1080,12 +1174,13 @@ export function App() {
 
         const failMsg = hasTurn
           ? 'No se pudo conectar ni usando TURN. Revisa credenciales y extensiones.'
-          : 'El navegador o red de la pantalla receptora bloqueó el P2P directo. Mira el mensaje pequeño bajo el código en la tele.';
+          : 'No se completó el P2P directo. Mira abajo el diagnóstico de candidatos (IPv4 vs .local).';
 
-        armWatchdog(mode === 'all' ? (hasTurn ? 9_000 : 14_000) : 15_000, failMsg);
+        armWatchdog(mode === 'all' ? (hasTurn ? 9_000 : 16_000) : 16_000, failMsg);
 
         const pc = call.peerConnection;
         if (pc) {
+          activePc = pc;
           applyCodecPreference(pc, codecPref);
 
           let connectOpened = false;
@@ -1141,6 +1236,7 @@ export function App() {
 
           const checkState = () => {
             if (switchingToRelay || pcCallRef.current !== call) return;
+            setPcDiag(buildIceDiag(pc, localEvents));
             const isUp =
               pc.connectionState === 'connected' ||
               pc.iceConnectionState === 'connected' ||
@@ -1171,13 +1267,23 @@ export function App() {
             }
           };
 
+          pc.addEventListener('icecandidate', (ev) => {
+            if (switchingToRelay || pcCallRef.current !== call || !ev.candidate) return;
+            addCandidateLine(localEvents, ev.candidate.candidate);
+            setPcDiag(buildIceDiag(pc, localEvents));
+          });
+
           pc.addEventListener('connectionstatechange', checkState);
           pc.addEventListener('iceconnectionstatechange', checkState);
         }
 
         call.on('close', () => {
           if (!switchingToRelay && pcCallRef.current === call) {
-            stopSharing(false);
+            if (connected) {
+              stopSharing(false);
+            } else {
+              retryRelayOrFail('La tele cerró la conexión antes de mostrar imagen.');
+            }
           }
         });
 
@@ -1192,14 +1298,14 @@ export function App() {
         if (switchingToRelay || pcPeerRef.current !== senderPeer) return;
         if (err.type === 'peer-unavailable') {
           clearWatchdog();
-          stopSharing(false);
+          stopSharing(false, true);
           setPcStatus('error');
           setPcError('No se encontró ninguna pantalla con ese código. Comprueba que la web siga abierta allí.');
         } else if (err.type === 'webrtc') {
           retryRelayOrFail('WebRTC está bloqueado en este navegador o por una extensión/VPN.');
         } else {
           clearWatchdog();
-          stopSharing(false);
+          stopSharing(false, true);
           setPcStatus('error');
           setPcError('Error de señalización con PeerJS. Espera un segundo e inténtalo de nuevo.');
         }
@@ -1248,11 +1354,36 @@ export function App() {
           playsInline
           disablePictureInPicture
           muted={isMuted}
+          onLoadedData={(e) => {
+            if (e.currentTarget.videoWidth > 0) setHasVideoFrame(true);
+          }}
+          onPlaying={(e) => {
+            if (e.currentTarget.videoWidth > 0) setHasVideoFrame(true);
+          }}
+          onResize={(e) => {
+            if (e.currentTarget.videoWidth > 0) setHasVideoFrame(true);
+          }}
           style={{ transform: 'translateZ(0)' }}
           className={`h-full w-full ${fitMode === 'cover' ? 'object-cover' : 'object-contain'}`}
         />
 
-        {showStats && stats && (
+        {!hasVideoFrame && (
+          <div className="fixed inset-0 flex flex-col items-center justify-center bg-[#0d1117]/95 p-6 text-center text-white">
+            <p className="text-xl font-semibold">Conectando imagen en la tele...</p>
+            <p className="mt-3 max-w-2xl break-words rounded-lg border border-slate-700 bg-black px-4 py-3 font-mono text-xs text-slate-200 sm:text-sm">
+              {tvDiag}
+            </p>
+            <button
+              type="button"
+              onClick={() => clearTvSession(true, 'Cancelado desde la tele.')}
+              className="mt-5 rounded-lg bg-red-600 px-5 py-2.5 text-sm font-medium text-white transition hover:bg-red-500"
+            >
+              Cancelar y volver al código
+            </button>
+          </div>
+        )}
+
+        {hasVideoFrame && showStats && stats && (
           <div className="fixed top-4 left-4 rounded-xl border border-white/15 bg-black/80 px-3 py-2 font-mono text-xs text-slate-200">
             <span>
               {stats.width > 0 ? `${stats.width}×${stats.height}` : 'Esperando vídeo'} · {stats.fps} fps · {stats.mbps} Mbps · {stats.route}
@@ -1260,43 +1391,45 @@ export function App() {
           </div>
         )}
 
-        <div className="fixed right-4 bottom-4 flex flex-wrap items-center justify-end gap-2 rounded-xl border border-white/15 bg-black/80 p-2">
-          <button
-            type="button"
-            onClick={toggleMute}
-            className="rounded-lg bg-white/10 px-3 py-2 text-xs font-medium text-white transition hover:bg-white/20 sm:text-sm"
-          >
-            {isMuted ? 'Activar sonido' : 'Silenciar'}
-          </button>
-          <button
-            type="button"
-            onClick={() => setFitMode((m) => (m === 'contain' ? 'cover' : 'contain'))}
-            className="rounded-lg bg-white/10 px-3 py-2 text-xs font-medium text-white transition hover:bg-white/20 sm:text-sm"
-          >
-            {fitMode === 'contain' ? 'Rellenar' : 'Ajustar'}
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowStats((s) => !s)}
-            className="rounded-lg bg-white/10 px-3 py-2 text-xs font-medium text-white transition hover:bg-white/20 sm:text-sm"
-          >
-            {showStats ? 'Ocultar datos' : 'Ver datos'}
-          </button>
-          <button
-            type="button"
-            onClick={toggleFullscreen}
-            className="rounded-lg bg-white/10 px-3 py-2 text-xs font-medium text-white transition hover:bg-white/20 sm:text-sm"
-          >
-            {isFullscreen ? 'Salir pantalla completa' : 'Pantalla completa'}
-          </button>
-          <button
-            type="button"
-            onClick={() => clearTvSession(true, 'Desconectado manualmente.')}
-            className="rounded-lg bg-red-600 px-3 py-2 text-xs font-medium text-white transition hover:bg-red-500 sm:text-sm"
-          >
-            Desconectar
-          </button>
-        </div>
+        {hasVideoFrame && (
+          <div className="fixed right-4 bottom-4 flex flex-wrap items-center justify-end gap-2 rounded-xl border border-white/15 bg-black/80 p-2">
+            <button
+              type="button"
+              onClick={toggleMute}
+              className="rounded-lg bg-white/10 px-3 py-2 text-xs font-medium text-white transition hover:bg-white/20 sm:text-sm"
+            >
+              {isMuted ? 'Activar sonido' : 'Silenciar'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setFitMode((m) => (m === 'contain' ? 'cover' : 'contain'))}
+              className="rounded-lg bg-white/10 px-3 py-2 text-xs font-medium text-white transition hover:bg-white/20 sm:text-sm"
+            >
+              {fitMode === 'contain' ? 'Rellenar' : 'Ajustar'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowStats((s) => !s)}
+              className="rounded-lg bg-white/10 px-3 py-2 text-xs font-medium text-white transition hover:bg-white/20 sm:text-sm"
+            >
+              {showStats ? 'Ocultar datos' : 'Ver datos'}
+            </button>
+            <button
+              type="button"
+              onClick={toggleFullscreen}
+              className="rounded-lg bg-white/10 px-3 py-2 text-xs font-medium text-white transition hover:bg-white/20 sm:text-sm"
+            >
+              {isFullscreen ? 'Salir pantalla completa' : 'Pantalla completa'}
+            </button>
+            <button
+              type="button"
+              onClick={() => clearTvSession(true, 'Desconectado manualmente.')}
+              className="rounded-lg bg-red-600 px-3 py-2 text-xs font-medium text-white transition hover:bg-red-500 sm:text-sm"
+            >
+              Desconectar
+            </button>
+          </div>
+        )}
       </div>
     );
   }
@@ -1437,7 +1570,7 @@ export function App() {
               )}
             </div>
 
-            <p className="mt-3 rounded-lg border border-slate-800/90 bg-[#0b0f17] px-3 py-2 font-mono text-xs text-slate-300">
+            <p className="mt-3 break-words rounded-lg border border-slate-800/90 bg-[#0b0f17] px-3 py-2 font-mono text-xs text-slate-300">
               Estado: {tvDiag}
             </p>
 
@@ -1566,6 +1699,27 @@ export function App() {
                 Forzar arranque de bitrate por SDP (solo PC/móvil; desmarcado para TV)
               </label>
             </div>
+
+            {pcDiag && (
+              <p className="mt-3 break-words rounded-lg border border-slate-800/90 bg-[#0b0f17] px-3 py-2 font-mono text-xs text-slate-300">
+                {pcDiag}
+              </p>
+            )}
+
+            {supportsScreenCapture && (
+              <div className="mt-2">
+                <button
+                  type="button"
+                  onClick={() => void handleUnlockLocalIp()}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-800/50 px-3 py-2 text-xs font-medium text-slate-200 transition hover:bg-slate-700"
+                >
+                  Desbloquear IP local para TV (si sale .local y IPv4:0)
+                </button>
+                {ipUnlockMsg && (
+                  <p className="mt-1.5 text-xs text-slate-400">{ipUnlockMsg}</p>
+                )}
+              </div>
+            )}
 
             {pcError && (
               <div className="mt-4 rounded-xl border border-red-900/80 bg-red-950/60 px-4 py-3 text-sm text-red-300">
