@@ -64,7 +64,7 @@ interface VideoWithWebkit extends HTMLVideoElement {
 
 interface ReceiverWithLatency extends RTCRtpReceiver {
   playoutDelayHint?: number;
-  jitterBufferTarget?: number | null;
+  jitterBufferTarget: number | null;
 }
 
 interface EncodingWithPriority extends RTCRtpEncodingParameters {
@@ -84,6 +84,13 @@ interface StreamStats {
   mbps: number;
   codec: string;
   route: string;
+  impl: string;
+  limit: string;
+  dropped: number;
+  freezes: number;
+  jitterMs: number;
+  rttMs: number;
+  frames: number;
 }
 
 interface CandidateSummary {
@@ -119,7 +126,14 @@ type QualityPresetId =
   | '1080p30-tv';
 
 type CodecPref = 'h264-baseline' | 'h264-high' | 'auto' | 'vp8';
-type LatencyMode = 'smooth' | 'gaming' | 'auto';
+type LatencyMode = 'gaming' | 'balanced' | 'smooth';
+
+interface LiveSettings {
+  mbps: number;
+  fps: number;
+  scale: number;
+  latency: LatencyMode;
+}
 
 interface QualityPreset {
   id: QualityPresetId;
@@ -210,10 +224,12 @@ const QUALITY_PRESETS: QualityPreset[] = [
 ];
 
 const LATENCY_LABELS: Record<LatencyMode, string> = {
-  smooth: 'Buffer: Suave (40 ms)',
-  gaming: 'Buffer: Gaming (10 ms)',
-  auto: 'Buffer: Auto',
+  gaming: 'Buffer: Gaming (0-10 ms)',
+  balanced: 'Buffer: Equilibrado (25 ms)',
+  smooth: 'Buffer: Suave (50 ms)',
 };
+const LATENCY_MS: Record<LatencyMode, number> = { gaming: 0, balanced: 25, smooth: 50 };
+const MAX_SDP_KBPS = 30_000;
 
 type TvStatus = 'loading' | 'ready' | 'receiving' | 'error';
 type PcStatus = 'idle' | 'connecting' | 'retrying' | 'sharing' | 'error';
@@ -420,6 +436,30 @@ function boostVideoSdp(
   }
 }
 
+function mungeOpus(sdp: string): string {
+  const pt = sdp.match(/a=rtpmap:(\d+) opus\/48000\/2/i)?.[1];
+  if (!pt) return sdp;
+  return sdp.replace(new RegExp(`a=fmtp:${pt} ([^\r\n]*)`), (_m, params: string) => {
+    const kept = params
+      .split(';')
+      .filter((p) => p && !/^\s*(stereo|sprop-stereo|maxaveragebitrate|cbr|usedtx)=/.test(p));
+    return `a=fmtp:${pt} ${[...kept, 'stereo=1', 'sprop-stereo=1', 'maxaveragebitrate=192000', 'cbr=1', 'usedtx=0'].join(';')}`;
+  });
+}
+
+// El emisor configura sus codificadores con la RESPUESTA de la tele: se ajusta aquí, en el PC.
+function patchRemoteAnswer(pc: RTCPeerConnection, preset: QualityPreset, boost: boolean): void {
+  const original = pc.setRemoteDescription.bind(pc) as (d: RTCSessionDescriptionInit) => Promise<void>;
+  pc.setRemoteDescription = ((desc: RTCSessionDescriptionInit) => {
+    if (desc.type !== 'answer' || !desc.sdp) return original(desc);
+    let sdp = mungeOpus(desc.sdp);
+    if (boost) {
+      sdp = boostVideoSdp(sdp, MAX_SDP_KBPS, preset.startBitrateKbps, Math.min(preset.minBitrateKbps, 2000));
+    }
+    return original({ type: desc.type, sdp }).catch(() => original(desc));
+  }) as RTCPeerConnection['setRemoteDescription'];
+}
+
 function applyCodecPreference(pc: RTCPeerConnection, pref: CodecPref): void {
   if (pref === 'auto') return;
   try {
@@ -438,7 +478,7 @@ function applyCodecPreference(pc: RTCPeerConnection, pref: CodecPref): void {
 
       const high = h264.filter((c) => {
         const f = (c.sdpFmtpLine || '').toLowerCase();
-        return isMode1(c) && (f.includes('profile-level-id=6400') || f.includes('profile-level-id=4d00'));
+        return isMode1(c) && /profile-level-id=(64|4d)/.test(f);
       });
       const baseline = h264.filter((c) => {
         const f = (c.sdpFmtpLine || '').toLowerCase();
@@ -478,78 +518,59 @@ function applyCodecPreference(pc: RTCPeerConnection, pref: CodecPref): void {
   }
 }
 
-async function tuneSenders(pc: RTCPeerConnection, preset: QualityPreset): Promise<void> {
-  try {
-    const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
-    if (videoSender) {
-      const params = videoSender.getParameters() as RTCRtpSendParameters & {
-        degradationPreference?: 'maintain-framerate' | 'maintain-resolution' | 'balanced';
-      };
-      if (!params.encodings || params.encodings.length === 0) {
-        params.encodings = [{}];
+async function tuneSenders(
+  pc: RTCPeerConnection,
+  preset: QualityPreset,
+  live: LiveSettings,
+  keyFrame = false,
+): Promise<void> {
+  for (const sender of pc.getSenders()) {
+    const kind = sender.track?.kind;
+    if (!kind) continue;
+    // Dos pasadas: si el navegador rechaza la prioridad, el bitrate y los FPS ya quedaron aplicados.
+    for (const withPriority of [false, true]) {
+      try {
+        const params = sender.getParameters() as RTCRtpSendParameters & { degradationPreference?: string };
+        if (!params.encodings?.length) params.encodings = [{}];
+        const enc = params.encodings[0] as EncodingWithPriority;
+        if (kind === 'video') {
+          enc.maxBitrate = live.mbps * 1_000_000;
+          enc.maxFramerate = live.fps;
+          enc.scaleResolutionDownBy = live.scale;
+          params.degradationPreference = preset.degradation;
+        } else {
+          enc.maxBitrate = 192_000;
+        }
+        if (withPriority) {
+          enc.priority = 'high';
+          enc.networkPriority = 'high';
+        }
+        const apply = sender.setParameters.bind(sender) as (p: RTCRtpSendParameters, o?: unknown) => Promise<void>;
+        await apply(
+          params,
+          keyFrame && kind === 'video' ? { encodingOptions: params.encodings.map(() => ({ keyFrame: true })) } : undefined,
+        );
+      } catch {
+        // Parámetro no soportado
       }
-      const enc = params.encodings[0] as EncodingWithPriority;
-      enc.maxBitrate = preset.maxBitrate;
-      enc.maxFramerate = preset.maxFps;
-      enc.priority = 'high';
-      enc.networkPriority = 'high';
-      if (preset.lockResolution) {
-        enc.scaleResolutionDownBy = 1;
-      } else {
-        delete enc.scaleResolutionDownBy;
-      }
-      params.degradationPreference = preset.degradation;
-      await videoSender.setParameters(params);
     }
-  } catch {
-    // Ignorar si el navegador limita setParameters de vídeo
-  }
-
-  try {
-    const audioSender = pc.getSenders().find((s) => s.track?.kind === 'audio');
-    if (audioSender) {
-      const params = audioSender.getParameters();
-      if (!params.encodings || params.encodings.length === 0) {
-        params.encodings = [{}];
-      }
-      const enc = params.encodings[0] as EncodingWithPriority;
-      enc.maxBitrate = 192_000;
-      enc.priority = 'high';
-      enc.networkPriority = 'high';
-      await audioSender.setParameters(params);
-    }
-  } catch {
-    // Ignorar si el navegador limita setParameters de audio
   }
 }
 
 function applySingleReceiverTuning(receiver: RTCRtpReceiver, mode: LatencyMode): void {
   const rx = receiver as ReceiverWithLatency;
+  // El audio necesita al menos 20 ms para no chasquear
+  const ms = receiver.track?.kind === 'audio' ? Math.max(20, LATENCY_MS[mode]) : LATENCY_MS[mode];
   try {
-    if (mode === 'gaming') {
-      if ('playoutDelayHint' in rx) rx.playoutDelayHint = 0.01;
-      if ('jitterBufferTarget' in rx) rx.jitterBufferTarget = 10;
-    } else if (mode === 'smooth') {
-      if ('playoutDelayHint' in rx) rx.playoutDelayHint = 0.04;
-      if ('jitterBufferTarget' in rx) rx.jitterBufferTarget = 40;
-    } else {
-      if ('playoutDelayHint' in rx) rx.playoutDelayHint = undefined;
-      if ('jitterBufferTarget' in rx) rx.jitterBufferTarget = null;
-    }
+    if ('playoutDelayHint' in rx) rx.playoutDelayHint = ms / 1000;
+    if ('jitterBufferTarget' in rx) rx.jitterBufferTarget = ms;
   } catch {
-    // Ignorar si la versión de VIDAA no soporta estas propiedades
+    // VIDAA puede no soportarlo
   }
 }
 
 function applyReceiverTuning(pc: RTCPeerConnection | undefined, mode: LatencyMode): void {
-  if (!pc) return;
-  try {
-    pc.getReceivers().forEach((receiver) => {
-      applySingleReceiverTuning(receiver, mode);
-    });
-  } catch {
-    // Ignorar
-  }
+  pc?.getReceivers().forEach((r) => applySingleReceiverTuning(r, mode));
 }
 
 function mapRouteLabel(localType?: string, remoteType?: string): string {
@@ -559,90 +580,168 @@ function mapRouteLabel(localType?: string, remoteType?: string): string {
   return 'Conectando';
 }
 
+interface StatsMemory {
+  bytes: number;
+  ts: number;
+  delay: number;
+  count: number;
+}
+
+async function readStats(
+  pc: RTCPeerConnection,
+  direction: 'inbound-rtp' | 'outbound-rtp',
+  mem: StatsMemory,
+): Promise<StreamStats> {
+  const report = await pc.getStats();
+  const all = new Map<string, Record<string, unknown>>();
+  report.forEach((v) => all.set(String((v as { id: string }).id), v as Record<string, unknown>));
+  const list = [...all.values()];
+  const rtp = list.find((i) => i.type === direction && i.kind === 'video') ?? {};
+  const transport = list.find((i) => i.type === 'transport' && i.selectedCandidatePairId);
+  const pair =
+    all.get(String(transport?.selectedCandidatePairId)) ??
+    list.find((i) => i.type === 'candidate-pair' && i.state === 'succeeded' && i.nominated) ??
+    {};
+  const num = (v: unknown) => Number(v || 0);
+  const bytes = num(direction === 'inbound-rtp' ? rtp.bytesReceived : rtp.bytesSent);
+  const ts = num(rtp.timestamp);
+  const mbps = mem.ts && ts > mem.ts && bytes >= mem.bytes ? (bytes - mem.bytes) / (ts - mem.ts) / 125 : 0;
+  const delay = num(rtp.jitterBufferDelay);
+  const count = num(rtp.jitterBufferEmittedCount);
+  const jitterMs = count > mem.count ? ((delay - mem.delay) / (count - mem.count)) * 1000 : 0;
+  Object.assign(mem, { bytes, ts, delay, count });
+  return {
+    width: num(rtp.frameWidth),
+    height: num(rtp.frameHeight),
+    fps: Math.round(num(rtp.framesPerSecond)),
+    mbps: Number(mbps.toFixed(1)),
+    codec: String(all.get(String(rtp.codecId))?.mimeType || '').replace('video/', ''),
+    route: mapRouteLabel(
+      all.get(String(pair.localCandidateId))?.candidateType as string | undefined,
+      all.get(String(pair.remoteCandidateId))?.candidateType as string | undefined,
+    ),
+    impl: String((direction === 'inbound-rtp' ? rtp.decoderImplementation : rtp.encoderImplementation) || 'oculto por el navegador'),
+    limit: String(rtp.qualityLimitationReason || ''),
+    dropped: num(rtp.framesDropped),
+    freezes: num(rtp.freezeCount),
+    jitterMs: Math.round(jitterMs),
+    rttMs: Math.round(num(pair.currentRoundTripTime) * 1000),
+    frames: num(rtp.framesDecoded),
+  };
+}
+
 interface TvStatsBadgeProps {
   callRef: RefObject<PeerMediaConnection | null>;
+  connRef: RefObject<PeerDataConnection | null>;
   visible: boolean;
 }
 
-// Componente aislado para que actualizar fps/Mbps cada 2 s no redibuje el <video> en la TV
-function TvStatsBadge({ callRef, visible }: TvStatsBadgeProps) {
+// Aislado: actualizar estadísticas no redibuja el <video>
+function TvStatsBadge({ callRef, connRef, visible }: TvStatsBadgeProps) {
   const [stats, setStats] = useState<StreamStats | null>(null);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
 
   useEffect(() => {
-    if (!visible) return;
-    let prevBytes = 0;
-    let prevTs = 0;
-
+    const mem: StatsMemory = { bytes: 0, ts: 0, delay: 0, count: 0 };
     const interval = window.setInterval(async () => {
       const pc = callRef.current?.peerConnection;
       if (!pc) return;
       try {
-        const report = await pc.getStats();
-        let width = 0;
-        let height = 0;
-        let fps = 0;
-        let mbps = 0;
-        let codecId = '';
-        let localId = '';
-        let remoteId = '';
-        const candidates = new Map<string, string>();
-        const codecs = new Map<string, string>();
-
-        report.forEach((stat) => {
-          const item = stat as unknown as Record<string, unknown>;
-          if (item.type === 'inbound-rtp' && item.kind === 'video') {
-            width = Number(item.frameWidth || 0);
-            height = Number(item.frameHeight || 0);
-            fps = Math.round(Number(item.framesPerSecond || 0));
-            codecId = String(item.codecId || '');
-            const bytes = Number(item.bytesReceived || 0);
-            const ts = Number(item.timestamp || 0);
-            if (prevTs > 0 && ts > prevTs && bytes >= prevBytes) {
-              mbps = ((bytes - prevBytes) * 8) / ((ts - prevTs) / 1000) / 1_000_000;
-            }
-            prevBytes = bytes;
-            prevTs = ts;
-          } else if (item.type === 'codec') {
-            const mime = String(item.mimeType || '').replace(/^video\//i, '').toUpperCase();
-            if (mime) codecs.set(String(item.id || ''), mime);
-          } else if (
-            item.type === 'candidate-pair' &&
-            item.state === 'succeeded' &&
-            (item.nominated === true || !localId)
-          ) {
-            localId = String(item.localCandidateId || '');
-            remoteId = String(item.remoteCandidateId || '');
-          } else if (item.type === 'local-candidate' || item.type === 'remote-candidate') {
-            candidates.set(String(item.id || ''), String(item.candidateType || ''));
-          }
-        });
-
-        setStats({
-          width,
-          height,
-          fps,
-          mbps: Number(mbps.toFixed(1)),
-          codec: codecs.get(codecId) || '',
-          route: mapRouteLabel(candidates.get(localId), candidates.get(remoteId)),
-        });
+        const next = await readStats(pc, 'inbound-rtp', mem);
+        if (visibleRef.current) setStats(next);
+        connRef.current?.send({ type: 'tv-stats', stats: next });
       } catch {
-        // Ignorar si se está cerrando
+        // Cerrando
       }
     }, 2000);
-
-    return () => {
-      window.clearInterval(interval);
-    };
-  }, [callRef, visible]);
+    return () => window.clearInterval(interval);
+  }, [callRef, connRef]);
 
   if (!visible || !stats) return null;
 
   return (
-    <div className="fixed top-4 left-4 rounded-xl border border-white/15 bg-black/80 px-3 py-2 font-mono text-xs text-slate-200">
-      <span>
-        {stats.width > 0 ? `${stats.width}×${stats.height}` : 'Esperando vídeo'} · {stats.fps} fps · {stats.mbps} Mbps
-        {stats.codec ? ` · ${stats.codec}` : ''} · {stats.route}
-      </span>
+    <div className="fixed top-4 left-4 rounded-lg bg-black/80 px-3 py-2 font-mono text-xs text-slate-200">
+      <div>{stats.width}×{stats.height} · {stats.fps} fps · {stats.mbps} Mbps · {stats.codec} · {stats.route}</div>
+      <div>Deco: {stats.impl} · perdidos {stats.dropped} · congelados {stats.freezes}</div>
+      <div>Buffer {stats.jitterMs} ms · RTT {stats.rttMs} ms</div>
+    </div>
+  );
+}
+
+interface PcPanelProps {
+  pcRef: RefObject<RTCPeerConnection | null>;
+  connRef: RefObject<PeerDataConnection | null>;
+  liveRef: RefObject<LiveSettings>;
+  tvStatsRef: RefObject<StreamStats | null>;
+  preset: QualityPreset;
+}
+
+function PcPanel({ pcRef, connRef, liveRef, tvStatsRef, preset }: PcPanelProps) {
+  const [live, setLive] = useState<LiveSettings>(() => ({ ...liveRef.current }));
+  const [pcStats, setPcStats] = useState<StreamStats | null>(null);
+
+  useEffect(() => {
+    const mem: StatsMemory = { bytes: 0, ts: 0, delay: 0, count: 0 };
+    const interval = window.setInterval(() => {
+      const pc = pcRef.current;
+      if (pc) readStats(pc, 'outbound-rtp', mem).then(setPcStats).catch(() => {});
+    }, 2000);
+    return () => window.clearInterval(interval);
+  }, [pcRef]);
+
+  const update = (patch: Partial<LiveSettings>) => {
+    const next = { ...liveRef.current, ...patch };
+    liveRef.current = next;
+    setLive(next);
+    if (pcRef.current) void tuneSenders(pcRef.current, preset, next);
+    if (patch.latency) connRef.current?.send({ type: 'latency', mode: patch.latency });
+  };
+
+  const select = (label: string, value: string | number, options: [string | number, string][], onPick: (v: string) => void) => (
+    <label className="text-xs text-slate-400">
+      {label}
+      <select
+        value={value}
+        onChange={(e) => onPick(e.target.value)}
+        style={{ colorScheme: 'dark' }}
+        className="mt-1 w-full rounded-lg border border-slate-700 bg-[#0b0f17] px-2 py-2 text-white"
+      >
+        {options.map(([v, text]) => (
+          <option key={v} value={v}>{text}</option>
+        ))}
+      </select>
+    </label>
+  );
+  const tv = tvStatsRef.current;
+
+  return (
+    <div className="mt-4 rounded-xl border border-slate-700 p-3">
+      <div className="grid grid-cols-2 gap-2">
+        {select('Bitrate', live.mbps, [...new Set([6, 8, 10, 12, 15, 18, 20, 25])].map((n) => [n, `${n} Mbps`]), (v) => update({ mbps: Number(v) }))}
+        {select('FPS', live.fps, [[30, '30'], [60, '60']], (v) => update({ fps: Number(v) }))}
+        {select('Escala', live.scale, [[1, '1x'], [1.25, '1.25x'], [1.5, '1.5x']], (v) => update({ scale: Number(v) }))}
+        {select('Buffer TV', live.latency, Object.entries(LATENCY_LABELS), (v) => update({ latency: v as LatencyMode }))}
+      </div>
+      <button
+        type="button"
+        onClick={() => pcRef.current && void tuneSenders(pcRef.current, preset, liveRef.current, true)}
+        className="mt-2 w-full rounded-lg bg-slate-800 px-3 py-2 text-xs text-slate-200"
+      >
+        Reaplicar y pedir keyframe
+      </button>
+      {pcStats && (
+        <div className="mt-2 font-mono text-xs break-words text-slate-300">
+          <div>PC: {pcStats.width}×{pcStats.height} · {pcStats.fps} fps · {pcStats.mbps} Mbps · {pcStats.codec}</div>
+          <div>Codificador: {pcStats.impl} · límite: {pcStats.limit || 'n/d'} · RTT {pcStats.rttMs} ms</div>
+          {tv && (
+            <>
+              <div>TV: {tv.width}×{tv.height} · {tv.fps} fps · buffer {tv.jitterMs} ms</div>
+              <div>Deco: {tv.impl} · perdidos {tv.dropped} · congelados {tv.freezes}</div>
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -668,14 +767,13 @@ export function App() {
   const [autoplayBlocked, setAutoplayBlocked] = useState<boolean>(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [fitMode, setFitMode] = useState<'contain' | 'cover'>('contain');
-  const [latencyMode, setLatencyMode] = useState<LatencyMode>('smooth');
+  const [latencyMode, setLatencyMode] = useState<LatencyMode>('balanced');
   const [showStats, setShowStats] = useState<boolean>(true);
-  const [controlsVisible, setControlsVisible] = useState<boolean>(true);
 
   const [inputCode, setInputCode] = useState<string>(initialUrlCode);
   const [qualityId, setQualityId] = useState<QualityPresetId>('1080p60-gaming');
   const [codecPref, setCodecPref] = useState<CodecPref>('h264-baseline');
-  const [boostSdp, setBoostSdp] = useState<boolean>(false);
+  const [boostSdp, setBoostSdp] = useState<boolean>(true);
   const [includeAudio, setIncludeAudio] = useState<boolean>(true);
   const [pcStatus, setPcStatus] = useState<PcStatus>('idle');
   const [pcError, setPcError] = useState<string>('');
@@ -690,7 +788,7 @@ export function App() {
   const remoteStreamRef = useRef<MediaStream | null>(null);
   const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
   const isMutedRef = useRef<boolean>(false);
-  const latencyModeRef = useRef<LatencyMode>('smooth');
+  const latencyModeRef = useRef<LatencyMode>('balanced');
 
   const pcPeerRef = useRef<PeerInstance | null>(null);
   const pcCallRef = useRef<PeerMediaConnection | null>(null);
@@ -698,6 +796,11 @@ export function App() {
   const localStreamRef = useRef<MediaStream | null>(null);
   const pcRetryTimerRef = useRef<number | null>(null);
   const pcTuneTimersRef = useRef<number[]>([]);
+
+  const pcRtcRef = useRef<RTCPeerConnection | null>(null);
+  const liveRef = useRef<LiveSettings>({ mbps: 20, fps: 60, scale: 1, latency: 'balanced' });
+  const tvStatsRef = useRef<StreamStats | null>(null);
+  const controlsRef = useRef<HTMLDivElement | null>(null);
 
   const videoRef = useRef<VideoWithWebkit | null>(null);
   const videoContainerRef = useRef<HTMLDivElement | null>(null);
@@ -745,7 +848,6 @@ export function App() {
       }
       setHasVideoFrame(false);
       setAutoplayBlocked(false);
-      setControlsVisible(true);
       if (diagMessage) {
         setTvDiag(diagMessage);
       }
@@ -780,6 +882,8 @@ export function App() {
       pcCallRef.current = null;
       pcPeerRef.current = null;
       localStreamRef.current = null;
+      pcRtcRef.current = null;
+      tvStatsRef.current = null;
 
       if (notifyTv && oldConn) {
         try {
@@ -916,6 +1020,10 @@ export function App() {
             }
             tvConnRef.current = conn;
             conn.on('data', (data) => {
+              const msg = data as { type?: string; mode?: LatencyMode } | null;
+              if (msg?.type === 'latency' && msg.mode && msg.mode in LATENCY_MS) {
+                setLatencyMode(msg.mode);
+              }
               if (
                 typeof data === 'object' &&
                 data !== null &&
@@ -937,10 +1045,9 @@ export function App() {
           });
 
           peer.on('call', (call) => {
-            if (tvCallRef.current && tvCallRef.current !== call) {
-              tvCallRef.current.close();
-            }
+            const previousCall = tvCallRef.current;
             tvCallRef.current = call;
+            if (previousCall && previousCall !== call) previousCall.close();
             tvCallFailedRef.current = false;
             remoteStreamRef.current = null;
             setHasVideoFrame(false);
@@ -949,7 +1056,7 @@ export function App() {
             isMutedRef.current = false;
             setTvDiag('Llamada recibida · negociando ICE...');
 
-            call.answer();
+            call.answer(undefined, { sdpTransform: mungeOpus });
 
             call.on('stream', (stream) => {
               attachRemoteStream(stream, call);
@@ -1147,30 +1254,27 @@ export function App() {
     };
   }, [tvStatus, autoplayBlocked]);
 
-  // Auto-ocultar botones en la tele tras 5 s sin actividad (ideal para jugar)
+  // Auto-ocultar controles sin re-renderizar React
   useEffect(() => {
     if (tvStatus !== 'receiving' || !hasVideoFrame) return;
-    if (autoplayBlocked) {
-      setControlsVisible(true);
-      return;
-    }
-
-    let hideTimer = window.setTimeout(() => setControlsVisible(false), 5000);
-    const wake = () => {
-      setControlsVisible(true);
-      window.clearTimeout(hideTimer);
-      hideTimer = window.setTimeout(() => setControlsVisible(false), 5000);
+    let timer = 0;
+    const show = (visible: boolean) => {
+      const el = controlsRef.current;
+      if (!el) return;
+      el.style.opacity = visible ? '1' : '0';
+      el.style.pointerEvents = visible ? 'auto' : 'none';
     };
-
-    window.addEventListener('mousemove', wake);
-    window.addEventListener('pointerdown', wake);
-    window.addEventListener('keydown', wake);
-
+    const wake = () => {
+      show(true);
+      window.clearTimeout(timer);
+      if (!autoplayBlocked) timer = window.setTimeout(() => show(false), 5000);
+    };
+    wake();
+    const events = ['mousemove', 'pointerdown', 'keydown'];
+    events.forEach((e) => window.addEventListener(e, wake));
     return () => {
-      window.clearTimeout(hideTimer);
-      window.removeEventListener('mousemove', wake);
-      window.removeEventListener('pointerdown', wake);
-      window.removeEventListener('keydown', wake);
+      window.clearTimeout(timer);
+      events.forEach((e) => window.removeEventListener(e, wake));
     };
   }, [tvStatus, hasVideoFrame, autoplayBlocked]);
 
@@ -1319,6 +1423,15 @@ export function App() {
       };
     }
 
+    stream.getAudioTracks().forEach((t) => {
+      t.contentHint = 'music';
+    });
+    liveRef.current = {
+      mbps: preset.maxBitrate / 1_000_000,
+      fps: preset.maxFps,
+      scale: 1,
+      latency: liveRef.current.latency,
+    };
     localStreamRef.current = stream;
     setPcStatus('connecting');
     setPcDiag('Abriendo conexión de señalización...');
@@ -1338,6 +1451,36 @@ export function App() {
     const targetId = PEER_PREFIX + cleanCode;
     const iceServers = buildIceServers(turnConfig);
     const hasTurn = hasTurnEntry(iceServers);
+
+    let everUp = false;
+    let retries = 0;
+    let forcedCodec: CodecPref = codecPref;
+
+    const reconnect = () => {
+      if (localStreamRef.current !== stream) return;
+      if (pcRetryTimerRef.current !== null) window.clearTimeout(pcRetryTimerRef.current);
+      clearTuneTimers();
+      const oldCall = pcCallRef.current;
+      const oldConn = pcConnRef.current;
+      const oldPeer = pcPeerRef.current;
+      pcCallRef.current = null;
+      pcConnRef.current = null;
+      pcPeerRef.current = null;
+      pcRtcRef.current = null;
+      tvStatsRef.current = null;
+      oldCall?.close();
+      oldConn?.close();
+      oldPeer?.destroy();
+      retries += 1;
+      if (retries > 10) {
+        stopSharing(false, true);
+        setPcStatus('error');
+        setPcError('No se pudo recuperar la conexión con la tele.');
+        return;
+      }
+      setPcStatus('retrying');
+      pcRetryTimerRef.current = window.setTimeout(() => attemptConnection('all'), Math.min(1000 * retries, 5000));
+    };
 
     const attemptConnection = (mode: IceMode) => {
       if (localStreamRef.current !== stream) return;
@@ -1378,6 +1521,11 @@ export function App() {
         }
         clearWatchdog();
 
+        if (everUp) {
+          reconnect();
+          return;
+        }
+
         if (mode === 'all' && hasTurn) {
           switchingToRelay = true;
           const oldCall = pcCallRef.current;
@@ -1405,7 +1553,13 @@ export function App() {
         }
         stopSharing(false, true);
         setPcStatus('error');
-        setPcError(reasonMessage);
+        const local = activePc ? summarizeSdpCandidates(activePc.localDescription?.sdp) : localEvents;
+        const hidden = local.ipv4 === 0 && local.mdns > 0;
+        setPcError(
+          hidden
+            ? 'Chrome está ocultando tu IP (.local, IPv4:0). Pulsa "Desbloquear IP local" y vuelve a compartir.'
+            : reasonMessage,
+        );
       };
 
       const armWatchdog = (ms: number, msg: string) => {
@@ -1426,13 +1580,7 @@ export function App() {
           return;
         }
 
-        const maxKbps = Math.round(preset.maxBitrate / 1000);
-        const call = boostSdp
-          ? senderPeer.call(targetId, stream, {
-              sdpTransform: (sdp) =>
-                boostVideoSdp(sdp, maxKbps, preset.startBitrateKbps, preset.minBitrateKbps),
-            })
-          : senderPeer.call(targetId, stream);
+        const call = senderPeer.call(targetId, stream, { sdpTransform: mungeOpus });
 
         pcCallRef.current = call;
 
@@ -1445,7 +1593,9 @@ export function App() {
         const pc = call.peerConnection;
         if (pc) {
           activePc = pc;
-          applyCodecPreference(pc, codecPref);
+          applyCodecPreference(pc, forcedCodec);
+          patchRemoteAnswer(pc, preset, boostSdp);
+          pcRtcRef.current = pc;
 
           let connectOpened = false;
 
@@ -1455,7 +1605,12 @@ export function App() {
             try {
               const dataConn = senderPeer.connect(targetId, { reliable: true });
               pcConnRef.current = dataConn;
+              dataConn.on('open', () => {
+                dataConn.send({ type: 'latency', mode: liveRef.current.latency });
+              });
               dataConn.on('data', (data) => {
+                const msg = data as { type?: string; stats?: StreamStats } | null;
+                if (msg?.type === 'tv-stats' && msg.stats) tvStatsRef.current = msg.stats;
                 if (
                   typeof data === 'object' &&
                   data !== null &&
@@ -1498,6 +1653,7 @@ export function App() {
             }
           };
 
+          let dropTimer: number | null = null;
           const checkState = () => {
             if (switchingToRelay || pcCallRef.current !== call) return;
             setPcDiag(buildIceDiag(pc, localEvents));
@@ -1507,16 +1663,30 @@ export function App() {
               pc.iceConnectionState === 'completed';
 
             if (isUp) {
+              if (dropTimer !== null) window.clearTimeout(dropTimer);
+              dropTimer = null;
+              retries = 0;
               if (!connected) {
                 connected = true;
+                everUp = true;
+                // Si High/Main no decodifica en la tele, volver solo a Baseline
+                if (forcedCodec === 'h264-high') {
+                  pcTuneTimersRef.current.push(
+                    window.setTimeout(() => {
+                      if (pcCallRef.current === call && tvStatsRef.current?.frames === 0) {
+                        forcedCodec = 'h264-baseline';
+                        reconnect();
+                      }
+                    }, 9000),
+                  );
+                }
                 clearWatchdog();
                 setPcStatus('sharing');
-                void tuneSenders(pc, preset);
-                clearTuneTimers();
+                void tuneSenders(pc, preset, liveRef.current);
                 [500, 2000, 5000].forEach((delay) => {
                   const timer = window.setTimeout(() => {
                     if (pcCallRef.current === call) {
-                      void tuneSenders(pc, preset);
+                      void tuneSenders(pc, preset, liveRef.current);
                     }
                   }, delay);
                   pcTuneTimersRef.current.push(timer);
@@ -1528,7 +1698,15 @@ export function App() {
             }
 
             if (pc.connectionState === 'failed' || pc.iceConnectionState === 'failed') {
-              retryRelayOrFail(failMsg);
+              if (connected) reconnect();
+              else retryRelayOrFail(failMsg);
+              return;
+            }
+
+            if (connected && pc.connectionState === 'disconnected' && dropTimer === null) {
+              dropTimer = window.setTimeout(() => {
+                if (pcCallRef.current === call && pc.connectionState !== 'connected') reconnect();
+              }, 5000);
             }
           };
 
@@ -1545,7 +1723,7 @@ export function App() {
         call.on('close', () => {
           if (!switchingToRelay && pcCallRef.current === call) {
             if (connected) {
-              stopSharing(false);
+              reconnect();
             } else {
               retryRelayOrFail('La tele cerró la conexión antes de mostrar imagen.');
             }
@@ -1561,6 +1739,12 @@ export function App() {
 
       senderPeer.on('error', (err) => {
         if (switchingToRelay || pcPeerRef.current !== senderPeer) return;
+        // Con vídeo P2P activo, un fallo de señalización no debe cortarlo
+        if (connected) return;
+        if (everUp) {
+          reconnect();
+          return;
+        }
         if (err.type === 'peer-unavailable') {
           clearWatchdog();
           stopSharing(false, true);
@@ -1598,9 +1782,7 @@ export function App() {
   };
 
   const cycleLatencyMode = () => {
-    setLatencyMode((prev) =>
-      prev === 'smooth' ? 'gaming' : prev === 'gaming' ? 'auto' : 'smooth',
-    );
+    setLatencyMode((prev) => (prev === 'gaming' ? 'balanced' : prev === 'balanced' ? 'smooth' : 'gaming'));
   };
 
   const toggleFullscreen = () => {
@@ -1623,7 +1805,7 @@ export function App() {
     return (
       <div
         ref={videoContainerRef}
-        className="relative h-screen w-screen overflow-hidden bg-black select-none"
+        className="tv-stage relative h-screen w-screen overflow-hidden bg-black select-none"
       >
         <video
           ref={videoRef}
@@ -1641,12 +1823,7 @@ export function App() {
           onResize={(e) => {
             if (e.currentTarget.videoWidth > 0) setHasVideoFrame(true);
           }}
-          style={{
-            transform: 'translateZ(0)',
-            willChange: 'transform',
-            backfaceVisibility: 'hidden',
-          }}
-          className={`h-full w-full ${fitMode === 'cover' ? 'object-cover' : 'object-contain'}`}
+          className={`tv-video h-full w-full ${fitMode === 'cover' ? 'object-cover' : 'object-contain'}`}
         />
 
         {!hasVideoFrame && (
@@ -1665,7 +1842,7 @@ export function App() {
           </div>
         )}
 
-        {hasVideoFrame && <TvStatsBadge callRef={tvCallRef} visible={showStats} />}
+        {hasVideoFrame && <TvStatsBadge callRef={tvCallRef} connRef={tvConnRef} visible={showStats} />}
 
         {hasVideoFrame && autoplayBlocked && (
           <div className="fixed top-4 right-4 rounded-xl border border-amber-500/50 bg-amber-950/90 px-4 py-2.5 text-xs font-medium text-amber-200 sm:text-sm">
@@ -1675,9 +1852,8 @@ export function App() {
 
         {hasVideoFrame && (
           <div
-            className={`fixed right-4 bottom-4 flex flex-wrap items-center justify-end gap-2 rounded-xl border border-white/15 bg-black/80 p-2 transition-opacity duration-300 ${
-              controlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
-            }`}
+            ref={controlsRef}
+            className="fixed right-4 bottom-4 flex flex-wrap items-center justify-end gap-2 rounded-xl border border-white/15 bg-black/80 p-2"
           >
             <button
               type="button"
@@ -1970,7 +2146,7 @@ export function App() {
               <option value="h264-baseline">H.264 Baseline (confirmado en tu Smart TV)</option>
               <option value="h264-high">H.264 High / Main (más nitidez en gaming)</option>
               <option value="auto">Automático (a veces da más FPS en PC/móvil)</option>
-              <option value="vp8">VP8 (alternativa fluida si falla H.264)</option>
+              <option value="vp8">VP8 (en tu Hisense da pantalla negra)</option>
             </select>
 
             <div className="mt-3 space-y-2">
@@ -1993,7 +2169,7 @@ export function App() {
                   onChange={(e) => setBoostSdp(e.target.checked)}
                   className="h-4 w-4 accent-white"
                 />
-                Forzar arranque rápido de bitrate por SDP (más nítido desde el seg 1)
+                Arranque rápido de bitrate (desactívalo si la imagen falla)
               </label>
             </div>
 
@@ -2032,7 +2208,7 @@ export function App() {
 
             {pcStatus === 'retrying' && (
               <div className="mt-4 rounded-xl border border-amber-800 bg-amber-950/60 px-4 py-3 text-sm text-amber-200">
-                Reintentando por TURN...
+                Reconectando sin detener la captura...
               </div>
             )}
 
@@ -2040,6 +2216,16 @@ export function App() {
               <div className="mt-4 rounded-xl border border-emerald-900/80 bg-emerald-950/60 px-4 py-3 text-sm text-emerald-300">
                 Compartiendo en directo{pcRoute ? ` (${pcRoute})` : ''}.
               </div>
+            )}
+
+            {pcStatus === 'sharing' && (
+              <PcPanel
+                pcRef={pcRtcRef}
+                connRef={pcConnRef}
+                liveRef={liveRef}
+                tvStatsRef={tvStatsRef}
+                preset={QUALITY_PRESETS.find((p) => p.id === qualityId) ?? QUALITY_PRESETS[0]}
+              />
             )}
 
             {pcStatus === 'connecting' || pcStatus === 'retrying' || pcStatus === 'sharing' ? (
