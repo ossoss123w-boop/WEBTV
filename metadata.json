@@ -1,0 +1,6 @@
+{
+  "name": "ScreenCast TV",
+  "description": "Comparte la pantalla de tu ordenador en tu televisor a 1080p y 60 fps mediante un código.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
