@@ -85,17 +85,15 @@ const DEFAULT_STUN_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.cloudflare.com:3478' },
 ];
 
-/**
- * Opcional pero muy recomendado para conectar entre distintos Wi-Fi o datos 4G/5G:
- * pega aquí tus credenciales TURN de Cloudflare Realtime o Metered.ca.
- */
 const STATIC_TURN_SERVERS: RTCIceServer[] = [];
 
 type QualityPresetId =
-  | '1080p60-nitido'
-  | '1080p60-ultra'
   | '1080p60-fluido'
-  | 'native-60';
+  | '720p60-ultra'
+  | '1080p60-nitido'
+  | '1080p30-tv';
+
+type CodecPref = 'h264-baseline' | 'auto' | 'vp8';
 
 interface QualityPreset {
   id: QualityPresetId;
@@ -107,65 +105,60 @@ interface QualityPreset {
   startBitrateKbps: number;
   minBitrateKbps: number;
   maxFps: number;
-  preferCodec: 'H264' | 'VP9';
   degradation: 'maintain-resolution' | 'maintain-framerate';
   contentHint: 'detail' | 'motion';
 }
 
 const QUALITY_PRESETS: QualityPreset[] = [
   {
-    id: '1080p60-nitido',
-    label: '1080p · 60 fps Nítido (Recomendado)',
-    hint: 'H.264 · 4–16 Mbps (texto y escritorio ultra claros)',
-    maxWidth: 1920,
-    maxHeight: 1080,
-    maxBitrate: 16_000_000,
-    startBitrateKbps: 10_000,
-    minBitrateKbps: 4_000,
-    maxFps: 60,
-    preferCodec: 'H264',
-    degradation: 'maintain-resolution',
-    contentHint: 'detail',
-  },
-  {
-    id: '1080p60-ultra',
-    label: '1080p · 60 fps Ultra Texto',
-    hint: 'VP9 · 6–20 Mbps (máxima nitidez en PC/fibra)',
-    maxWidth: 1920,
-    maxHeight: 1080,
-    maxBitrate: 20_000_000,
-    startBitrateKbps: 14_000,
-    minBitrateKbps: 6_000,
-    maxFps: 60,
-    preferCodec: 'VP9',
-    degradation: 'maintain-resolution',
-    contentHint: 'detail',
-  },
-  {
     id: '1080p60-fluido',
-    label: '1080p · 60 fps Juegos / Vídeo',
-    hint: 'H.264 · 4–16 Mbps (prioriza fluidez sobre texto)',
+    label: '1080p · 60 fps Fluido (Recomendado)',
+    hint: 'Hasta 10 Mbps · prioriza 60 fps reales',
     maxWidth: 1920,
     maxHeight: 1080,
-    maxBitrate: 16_000_000,
-    startBitrateKbps: 10_000,
-    minBitrateKbps: 4_000,
+    maxBitrate: 10_000_000,
+    startBitrateKbps: 5_000,
+    minBitrateKbps: 500,
     maxFps: 60,
-    preferCodec: 'H264',
     degradation: 'maintain-framerate',
     contentHint: 'motion',
   },
   {
-    id: 'native-60',
-    label: 'Máxima / Nativa · 60 fps',
-    hint: 'Hasta 4K · 6–25 Mbps (PC ↔ PC)',
-    maxWidth: 3840,
-    maxHeight: 2160,
-    maxBitrate: 25_000_000,
-    startBitrateKbps: 16_000,
-    minBitrateKbps: 6_000,
+    id: '720p60-ultra',
+    label: '720p · 60 fps Máxima Fluidez',
+    hint: 'Hasta 6 Mbps · ideal para PC modesto y TV lenta',
+    maxWidth: 1280,
+    maxHeight: 720,
+    maxBitrate: 6_000_000,
+    startBitrateKbps: 3_500,
+    minBitrateKbps: 500,
     maxFps: 60,
-    preferCodec: 'H264',
+    degradation: 'maintain-framerate',
+    contentHint: 'motion',
+  },
+  {
+    id: '1080p60-nitido',
+    label: '1080p · 60 fps Texto Nítido',
+    hint: 'Hasta 14 Mbps · prioriza definición sobre FPS',
+    maxWidth: 1920,
+    maxHeight: 1080,
+    maxBitrate: 14_000_000,
+    startBitrateKbps: 8_000,
+    minBitrateKbps: 1_500,
+    maxFps: 60,
+    degradation: 'maintain-resolution',
+    contentHint: 'detail',
+  },
+  {
+    id: '1080p30-tv',
+    label: '1080p · 30 fps Estable (Bajo CPU)',
+    hint: 'Hasta 5 Mbps · más ligero para Smart TV',
+    maxWidth: 1920,
+    maxHeight: 1080,
+    maxBitrate: 5_000_000,
+    startBitrateKbps: 2_500,
+    minBitrateKbps: 400,
+    maxFps: 30,
     degradation: 'maintain-resolution',
     contentHint: 'detail',
   },
@@ -174,6 +167,7 @@ const QUALITY_PRESETS: QualityPreset[] = [
 type TvStatus = 'loading' | 'ready' | 'receiving' | 'error';
 type PcStatus = 'idle' | 'connecting' | 'retrying' | 'sharing' | 'error';
 type MobileTab = 'receive' | 'share';
+type IceMode = 'all' | 'relay';
 
 function generateSixDigitCode(): string {
   return String(Math.floor(100000 + Math.random() * 900000));
@@ -225,8 +219,15 @@ function buildIceServers(custom: CustomTurnConfig): RTCIceServer[] {
   return servers;
 }
 
+function hasTurnEntry(servers: RTCIceServer[]): boolean {
+  return servers.some((server) => {
+    const list = Array.isArray(server.urls) ? server.urls : [server.urls];
+    return list.some((u) => /^turns?:/i.test(String(u).trim()));
+  });
+}
+
 function hasTurnConfigured(custom: CustomTurnConfig): boolean {
-  return STATIC_TURN_SERVERS.length > 0 || custom.url.trim().length > 0;
+  return hasTurnEntry(buildIceServers(custom));
 }
 
 function readInitialCodeFromUrl(): string {
@@ -263,7 +264,6 @@ function boostVideoSdp(
   maxKbps: number,
   startKbps: number,
   minKbps: number,
-  withGoogleParams = true,
 ): string {
   try {
     const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
@@ -303,19 +303,17 @@ function boostVideoSdp(
           bandwidthAdded = true;
           continue;
         }
-        if (withGoogleParams) {
-          const fmtp = line.match(/^a=fmtp:(\d+)\s+(.+)$/);
-          if (fmtp && videoPts.has(fmtp[1])) {
-            const cleaned = fmtp[2]
-              .replace(/;?\s*x-google-(min|max|start)-bitrate=\d+/g, '')
-              .replace(/;\s*$/, '')
-              .replace(/^\s*;\s*/, '');
-            const sep = cleaned ? ';' : '';
-            out.push(
-              `a=fmtp:${fmtp[1]} ${cleaned}${sep}x-google-min-bitrate=${minKbps};x-google-start-bitrate=${startKbps};x-google-max-bitrate=${maxKbps}`,
-            );
-            continue;
-          }
+        const fmtp = line.match(/^a=fmtp:(\d+)\s+(.+)$/);
+        if (fmtp && videoPts.has(fmtp[1])) {
+          const cleaned = fmtp[2]
+            .replace(/;?\s*x-google-(min|max|start)-bitrate=\d+/g, '')
+            .replace(/;\s*$/, '')
+            .replace(/^\s*;\s*/, '');
+          const sep = cleaned ? ';' : '';
+          out.push(
+            `a=fmtp:${fmtp[1]} ${cleaned}${sep}x-google-min-bitrate=${minKbps};x-google-start-bitrate=${startKbps};x-google-max-bitrate=${maxKbps}`,
+          );
+          continue;
         }
       }
       out.push(line);
@@ -327,18 +325,37 @@ function boostVideoSdp(
   }
 }
 
-function applyCodecPreference(pc: RTCPeerConnection, prefer: 'H264' | 'VP9'): void {
+function applyCodecPreference(pc: RTCPeerConnection, pref: CodecPref): void {
+  if (pref === 'auto') return;
   try {
     if (typeof RTCRtpSender === 'undefined' || !RTCRtpSender.getCapabilities) return;
     const caps = RTCRtpSender.getCapabilities('video');
     if (!caps?.codecs?.length) return;
 
-    const targetMime = `video/${prefer}`.toLowerCase();
-    const preferred = caps.codecs.filter((c) => c.mimeType.toLowerCase() === targetMime);
-    if (preferred.length === 0) return;
+    let reordered: typeof caps.codecs = [];
 
-    const rest = caps.codecs.filter((c) => c.mimeType.toLowerCase() !== targetMime);
-    const reordered = [...preferred, ...rest];
+    if (pref === 'h264-baseline') {
+      const h264 = caps.codecs.filter((c) => c.mimeType.toLowerCase() === 'video/h264');
+      if (h264.length === 0) return;
+
+      const baseline = h264.filter((c) => {
+        const f = (c.sdpFmtpLine || '').toLowerCase();
+        return f.includes('packetization-mode=1') && (f.includes('42e01f') || f.includes('42001f'));
+      });
+      const mode1Rest = h264.filter(
+        (c) => !baseline.includes(c) && (c.sdpFmtpLine || '').toLowerCase().includes('packetization-mode=1'),
+      );
+      const otherH264 = h264.filter((c) => !baseline.includes(c) && !mode1Rest.includes(c));
+      const nonH264 = caps.codecs.filter((c) => c.mimeType.toLowerCase() !== 'video/h264');
+      reordered = [...baseline, ...mode1Rest, ...otherH264, ...nonH264];
+    } else if (pref === 'vp8') {
+      const vp8 = caps.codecs.filter((c) => c.mimeType.toLowerCase() === 'video/vp8');
+      if (vp8.length === 0) return;
+      const rest = caps.codecs.filter((c) => c.mimeType.toLowerCase() !== 'video/vp8');
+      reordered = [...vp8, ...rest];
+    }
+
+    if (reordered.length === 0) return;
 
     pc.getTransceivers().forEach((transceiver) => {
       if (
@@ -349,7 +366,7 @@ function applyCodecPreference(pc: RTCPeerConnection, prefer: 'H264' | 'VP9'): vo
       }
     });
   } catch {
-    // Algunos navegadores no permiten reordenar códecs manualmente
+    // Ignorar si el navegador no soporta setCodecPreferences
   }
 }
 
@@ -365,8 +382,12 @@ async function tuneVideoSender(pc: RTCPeerConnection, preset: QualityPreset): Pr
     }
     params.encodings[0].maxBitrate = preset.maxBitrate;
     params.encodings[0].maxFramerate = preset.maxFps;
-    params.encodings[0].scaleResolutionDownBy = 1;
     params.encodings[0].priority = 'high';
+    if (preset.degradation === 'maintain-resolution') {
+      params.encodings[0].scaleResolutionDownBy = 1;
+    } else {
+      delete params.encodings[0].scaleResolutionDownBy;
+    }
     params.degradationPreference = preset.degradation;
     await sender.setParameters(params);
   } catch {
@@ -394,6 +415,7 @@ export function App() {
   const [tvCode, setTvCode] = useState<string>('');
   const [tvStatus, setTvStatus] = useState<TvStatus>('loading');
   const [tvError, setTvError] = useState<string>('');
+  const [tvDiag, setTvDiag] = useState<string>('Iniciando receptor...');
   const [tvRetry, setTvRetry] = useState<number>(0);
   const [linkCopied, setLinkCopied] = useState<boolean>(false);
   const [isMuted, setIsMuted] = useState<boolean>(true);
@@ -403,8 +425,10 @@ export function App() {
   const [stats, setStats] = useState<StreamStats | null>(null);
 
   const [inputCode, setInputCode] = useState<string>(initialUrlCode);
-  const [qualityId, setQualityId] = useState<QualityPresetId>('1080p60-nitido');
-  const [includeAudio, setIncludeAudio] = useState<boolean>(true);
+  const [qualityId, setQualityId] = useState<QualityPresetId>('1080p60-fluido');
+  const [codecPref, setCodecPref] = useState<CodecPref>('h264-baseline');
+  const [boostSdp, setBoostSdp] = useState<boolean>(false);
+  const [includeAudio, setIncludeAudio] = useState<boolean>(false);
   const [pcStatus, setPcStatus] = useState<PcStatus>('idle');
   const [pcError, setPcError] = useState<string>('');
   const [pcRoute, setPcRoute] = useState<string>('');
@@ -438,7 +462,7 @@ export function App() {
   }, []);
 
   const clearTvSession = useCallback(
-    (notifyPc = false) => {
+    (notifyPc = false, diagMessage = 'Esperando conexión del ordenador...') => {
       if (notifyPc && tvConnRef.current) {
         try {
           tvConnRef.current.send({ type: 'tv-closed' });
@@ -459,6 +483,7 @@ export function App() {
         videoRef.current.srcObject = null;
       }
       setStats(null);
+      setTvDiag(diagMessage);
       releaseWakeLock();
       if (document.fullscreenElement) {
         document.exitFullscreen().catch(() => {});
@@ -524,7 +549,7 @@ export function App() {
     setPcRoute('');
   }, []);
 
-  // Modo receptor (TV, PC y móvil)
+  // Receptor (TV, PC y móvil)
   useEffect(() => {
     let cancelled = false;
     let reconnectTimer: number | null = null;
@@ -533,6 +558,7 @@ export function App() {
     setTvStatus('loading');
     setTvError('');
     setTvCode('');
+    setTvDiag('Conectando al servidor de códigos...');
 
     const initTvPeer = async () => {
       try {
@@ -554,11 +580,12 @@ export function App() {
             if (track.kind === 'video') {
               track.onended = () => {
                 if (tvCallRef.current === call) {
-                  clearTvSession(false);
+                  clearTvSession(false, 'Transmisión finalizada desde el ordenador.');
                 }
               };
             }
           });
+          setTvDiag('Vídeo recibido. Reproduciendo...');
           setTvStatus('receiving');
           if (videoRef.current && videoRef.current.srcObject !== target) {
             videoRef.current.srcObject = target;
@@ -569,6 +596,7 @@ export function App() {
         const createWithCode = () => {
           if (cancelled) return;
           const candidateCode = generateSixDigitCode();
+          // Sin iceCandidatePoolSize para máxima compatibilidad en navegadores Smart TV
           const peer = new PeerCtor(PEER_PREFIX + candidateCode, {
             config: { iceServers },
           });
@@ -582,6 +610,7 @@ export function App() {
             setTvCode(candidateCode);
             setTvStatus('ready');
             setTvError('');
+            setTvDiag('Listo · esperando llamada del ordenador...');
           });
 
           peer.on('connection', (conn) => {
@@ -596,7 +625,7 @@ export function App() {
                 'type' in data &&
                 (data as { type: unknown }).type === 'stop'
               ) {
-                clearTvSession(false);
+                clearTvSession(false, 'Transmisión detenida.');
               }
             });
             conn.on('close', () => {
@@ -613,11 +642,10 @@ export function App() {
             tvCallRef.current = call;
             remoteStreamRef.current = null;
             setIsMuted(true);
+            setTvDiag('Llamada recibida · negociando ICE...');
 
-            // Solo elevamos b=AS en la respuesta para mantener compatibilidad total en Smart TV
-            call.answer(undefined, {
-              sdpTransform: (sdp) => boostVideoSdp(sdp, 25_000, 10_000, 4_000, false),
-            });
+            // Respuesta limpia sin modificar SDP para evitar bloqueos en Smart TV
+            call.answer();
 
             call.on('stream', (stream) => {
               attachRemoteStream(stream, call);
@@ -625,6 +653,33 @@ export function App() {
 
             const pc = call.peerConnection;
             if (pc) {
+              let candCount = 0;
+              let ipv4Count = 0;
+
+              pc.addEventListener('icecandidate', (ev) => {
+                if (tvCallRef.current !== call || !ev.candidate) return;
+                candCount += 1;
+                if (/\b\d{1,3}(\.\d{1,3}){3}\b/.test(ev.candidate.candidate)) {
+                  ipv4Count += 1;
+                }
+                setTvDiag(
+                  `ICE: ${pc.iceConnectionState} · cand: ${candCount} (IPv4: ${ipv4Count})`,
+                );
+              });
+
+              pc.addEventListener('iceconnectionstatechange', () => {
+                if (tvCallRef.current !== call) return;
+                setTvDiag(
+                  `ICE: ${pc.iceConnectionState} · cand: ${candCount} (IPv4: ${ipv4Count})`,
+                );
+                if (pc.iceConnectionState === 'failed') {
+                  clearTvSession(
+                    false,
+                    `Fallo ICE en TV (cand: ${candCount}, IPv4: ${ipv4Count}). El navegador o red bloqueó P2P.`,
+                  );
+                }
+              });
+
               pc.addEventListener('track', (ev) => {
                 if (ev.streams && ev.streams[0]) {
                   attachRemoteStream(ev.streams[0], call);
@@ -638,26 +693,30 @@ export function App() {
                   tvCallRef.current === call &&
                   (pc.connectionState === 'failed' || pc.connectionState === 'closed')
                 ) {
-                  clearTvSession(false);
+                  clearTvSession(
+                    false,
+                    `Conexión cerrada/fallida (${pc.connectionState}, IPv4: ${ipv4Count}).`,
+                  );
                 }
               });
             }
 
             call.on('close', () => {
               if (tvCallRef.current === call) {
-                clearTvSession(false);
+                clearTvSession(false, 'Llamada cerrada.');
               }
             });
 
-            call.on('error', () => {
+            call.on('error', (err) => {
               if (tvCallRef.current === call) {
-                clearTvSession(false);
+                clearTvSession(false, `Error en llamada: ${err.type || 'desconocido'}`);
               }
             });
           });
 
           peer.on('disconnected', () => {
             if (cancelled || peer.destroyed) return;
+            setTvDiag('Reconectando señalización...');
             reconnectTimer = window.setTimeout(() => {
               if (!cancelled && !peer.destroyed && peer.disconnected) {
                 peer.reconnect();
@@ -673,6 +732,7 @@ export function App() {
               createWithCode();
               return;
             }
+            setTvDiag(`Error PeerJS: ${err.type}`);
             if (
               err.type === 'network' ||
               err.type === 'server-error' ||
@@ -733,6 +793,7 @@ export function App() {
     }
   }, [tvStatus, isMuted]);
 
+  // Lectura cada 2 s para no cargar el CPU de la Smart TV
   useEffect(() => {
     if (tvStatus !== 'receiving') return;
     let prevBytes = 0;
@@ -786,7 +847,7 @@ export function App() {
       } catch {
         // Ignorar si se está cerrando
       }
-    }, 1000);
+    }, 2000);
 
     return () => {
       window.clearInterval(interval);
@@ -858,13 +919,15 @@ export function App() {
 
     let stream: MediaStream;
     try {
+      const videoConstraints: MediaTrackConstraints = {
+        width: { ideal: preset.maxWidth },
+        height: { ideal: preset.maxHeight },
+        frameRate: { ideal: preset.maxFps, max: preset.maxFps },
+      };
+
       try {
         stream = await navigator.mediaDevices.getDisplayMedia({
-          video: {
-            width: { ideal: preset.maxWidth, max: preset.maxWidth },
-            height: { ideal: preset.maxHeight, max: preset.maxHeight },
-            frameRate: { ideal: preset.maxFps, max: preset.maxFps },
-          },
+          video: videoConstraints,
           audio: includeAudio
             ? {
                 echoCancellation: false,
@@ -879,11 +942,7 @@ export function App() {
           throw firstErr;
         }
         stream = await navigator.mediaDevices.getDisplayMedia({
-          video: {
-            width: { ideal: preset.maxWidth, max: preset.maxWidth },
-            height: { ideal: preset.maxHeight, max: preset.maxHeight },
-            frameRate: { ideal: preset.maxFps, max: preset.maxFps },
-          },
+          video: videoConstraints,
           audio: false,
         });
       }
@@ -911,32 +970,124 @@ export function App() {
     localStreamRef.current = stream;
     setPcStatus('connecting');
 
+    let PeerCtor: PeerConstructor;
     try {
-      const PeerCtor = await waitForPeerJs();
-      const targetId = PEER_PREFIX + cleanCode;
+      PeerCtor = await waitForPeerJs();
+    } catch (err) {
+      stopSharing(false);
+      setPcStatus('error');
+      setPcError(err instanceof Error ? err.message : 'No se pudo cargar PeerJS.');
+      return;
+    }
+
+    if (localStreamRef.current !== stream) return;
+
+    const targetId = PEER_PREFIX + cleanCode;
+    const iceServers = buildIceServers(turnConfig);
+    const hasTurn = hasTurnEntry(iceServers);
+
+    const attemptConnection = (mode: IceMode) => {
+      if (localStreamRef.current !== stream) return;
+
+      if (pcRetryTimerRef.current !== null) {
+        window.clearTimeout(pcRetryTimerRef.current);
+        pcRetryTimerRef.current = null;
+      }
+
       const senderPeer = new PeerCtor(undefined, {
-        config: { iceServers: buildIceServers(turnConfig) },
+        config: {
+          iceServers,
+          iceTransportPolicy: mode,
+        },
       });
       pcPeerRef.current = senderPeer;
 
+      let connected = false;
+      let switchingToRelay = false;
+
+      const clearWatchdog = () => {
+        if (pcRetryTimerRef.current !== null) {
+          window.clearTimeout(pcRetryTimerRef.current);
+          pcRetryTimerRef.current = null;
+        }
+      };
+
+      const retryRelayOrFail = (reasonMessage: string) => {
+        if (
+          connected ||
+          switchingToRelay ||
+          pcPeerRef.current !== senderPeer ||
+          localStreamRef.current !== stream
+        ) {
+          return;
+        }
+        clearWatchdog();
+
+        if (mode === 'all' && hasTurn) {
+          switchingToRelay = true;
+          const oldCall = pcCallRef.current;
+          const oldConn = pcConnRef.current;
+          pcCallRef.current = null;
+          pcConnRef.current = null;
+          pcPeerRef.current = null;
+          oldCall?.close();
+          oldConn?.close();
+          if (!senderPeer.destroyed) {
+            senderPeer.destroy();
+          }
+          setPcStatus('retrying');
+          setPcRoute('Relay TURN');
+          pcRetryTimerRef.current = window.setTimeout(() => {
+            if (localStreamRef.current === stream) {
+              attemptConnection('relay');
+            }
+          }, 250);
+          return;
+        }
+
+        stopSharing(false);
+        setPcStatus('error');
+        setPcError(reasonMessage);
+      };
+
+      const armWatchdog = (ms: number, msg: string) => {
+        clearWatchdog();
+        pcRetryTimerRef.current = window.setTimeout(() => {
+          retryRelayOrFail(msg);
+        }, ms);
+      };
+
+      armWatchdog(
+        10_000,
+        'No se pudo contactar con el servidor de códigos. Espera un segundo e inténtalo de nuevo.',
+      );
+
       senderPeer.on('open', () => {
-        if (pcPeerRef.current !== senderPeer) {
-          senderPeer.destroy();
+        if (switchingToRelay || pcPeerRef.current !== senderPeer || localStreamRef.current !== stream) {
+          if (!senderPeer.destroyed) senderPeer.destroy();
           return;
         }
 
         const maxKbps = Math.round(preset.maxBitrate / 1000);
-        const call = senderPeer.call(targetId, stream, {
-          sdpTransform: (sdp) =>
-            boostVideoSdp(sdp, maxKbps, preset.startBitrateKbps, preset.minBitrateKbps, true),
-        });
+        const call = boostSdp
+          ? senderPeer.call(targetId, stream, {
+              sdpTransform: (sdp) =>
+                boostVideoSdp(sdp, maxKbps, preset.startBitrateKbps, preset.minBitrateKbps),
+            })
+          : senderPeer.call(targetId, stream);
+
         pcCallRef.current = call;
+
+        const failMsg = hasTurn
+          ? 'No se pudo conectar ni usando TURN. Revisa credenciales y extensiones.'
+          : 'El navegador o red de la pantalla receptora bloqueó el P2P directo. Mira el mensaje pequeño bajo el código en la tele.';
+
+        armWatchdog(mode === 'all' ? (hasTurn ? 9_000 : 14_000) : 15_000, failMsg);
 
         const pc = call.peerConnection;
         if (pc) {
-          applyCodecPreference(pc, preset.preferCodec);
+          applyCodecPreference(pc, codecPref);
 
-          let iceRestarted = false;
           let connectOpened = false;
 
           const openControlChannel = () => {
@@ -956,7 +1107,7 @@ export function App() {
                 }
               });
               dataConn.on('error', () => {
-                // Canal opcional; nunca interrumpe el vídeo
+                // Canal opcional
               });
             } catch {
               // Ignorar
@@ -989,66 +1140,34 @@ export function App() {
           };
 
           const checkState = () => {
-            if (pcCallRef.current !== call) return;
-            const connected =
+            if (switchingToRelay || pcCallRef.current !== call) return;
+            const isUp =
               pc.connectionState === 'connected' ||
               pc.iceConnectionState === 'connected' ||
               pc.iceConnectionState === 'completed';
 
-            if (connected) {
-              if (pcRetryTimerRef.current !== null) {
-                window.clearTimeout(pcRetryTimerRef.current);
-                pcRetryTimerRef.current = null;
-              }
-              setPcStatus('sharing');
-              void tuneVideoSender(pc, preset);
-              // Reaplicar tras estabilizarse la conexión en Chromium
-              if (pcTuneTimerRef.current !== null) {
-                window.clearTimeout(pcTuneTimerRef.current);
-              }
-              pcTuneTimerRef.current = window.setTimeout(() => {
-                if (pcCallRef.current === call) {
-                  void tuneVideoSender(pc, preset);
+            if (isUp) {
+              if (!connected) {
+                connected = true;
+                clearWatchdog();
+                setPcStatus('sharing');
+                void tuneVideoSender(pc, preset);
+                if (pcTuneTimerRef.current !== null) {
+                  window.clearTimeout(pcTuneTimerRef.current);
                 }
-              }, 1500);
-              void updateSenderRoute();
-              openControlChannel();
+                pcTuneTimerRef.current = window.setTimeout(() => {
+                  if (pcCallRef.current === call) {
+                    void tuneVideoSender(pc, preset);
+                  }
+                }, 1500);
+                void updateSenderRoute();
+                openControlChannel();
+              }
               return;
             }
 
             if (pc.connectionState === 'failed' || pc.iceConnectionState === 'failed') {
-              if (!iceRestarted && typeof pc.restartIce === 'function') {
-                iceRestarted = true;
-                setPcStatus('retrying');
-                pc.restartIce();
-                pcRetryTimerRef.current = window.setTimeout(() => {
-                  if (
-                    pcCallRef.current === call &&
-                    pc.connectionState !== 'connected' &&
-                    pc.iceConnectionState !== 'connected' &&
-                    pc.iceConnectionState !== 'completed'
-                  ) {
-                    const hadTurn = hasTurnConfigured(turnConfig);
-                    stopSharing(false);
-                    setPcStatus('error');
-                    setPcError(
-                      hadTurn
-                        ? 'Falló el vídeo incluso usando TURN. Revisa usuario/URL de TURN o si hay VPN/extensión bloqueando WebRTC.'
-                        : 'El router, Wi-Fi o una extensión bloqueó el P2P directo. Desactiva bloqueadores para esta web o añade TURN en «Red / TURN».',
-                    );
-                  }
-                }, 7000);
-                return;
-              }
-
-              const hadTurn = hasTurnConfigured(turnConfig);
-              stopSharing(false);
-              setPcStatus('error');
-              setPcError(
-                hadTurn
-                  ? 'Falló el vídeo incluso usando TURN. Revisa tus credenciales TURN o VPN.'
-                  : 'El router, Wi-Fi o una extensión bloqueó el P2P directo. Desactiva bloqueadores para esta web o añade TURN en «Red / TURN».',
-              );
+              retryRelayOrFail(failMsg);
             }
           };
 
@@ -1057,37 +1176,37 @@ export function App() {
         }
 
         call.on('close', () => {
-          if (pcCallRef.current === call) {
+          if (!switchingToRelay && pcCallRef.current === call) {
             stopSharing(false);
           }
         });
 
         call.on('error', () => {
-          if (pcCallRef.current === call) {
-            stopSharing(false);
-            setPcStatus('error');
-            setPcError('Se perdió la conexión con la pantalla receptora.');
+          if (!switchingToRelay && pcCallRef.current === call) {
+            retryRelayOrFail('Se perdió la conexión con la pantalla receptora.');
           }
         });
       });
 
       senderPeer.on('error', (err) => {
-        if (pcPeerRef.current !== senderPeer) return;
-        stopSharing(false);
-        setPcStatus('error');
+        if (switchingToRelay || pcPeerRef.current !== senderPeer) return;
         if (err.type === 'peer-unavailable') {
+          clearWatchdog();
+          stopSharing(false);
+          setPcStatus('error');
           setPcError('No se encontró ninguna pantalla con ese código. Comprueba que la web siga abierta allí.');
         } else if (err.type === 'webrtc') {
-          setPcError('WebRTC está bloqueado en este navegador o por una extensión/VPN.');
+          retryRelayOrFail('WebRTC está bloqueado en este navegador o por una extensión/VPN.');
         } else {
+          clearWatchdog();
+          stopSharing(false);
+          setPcStatus('error');
           setPcError('Error de señalización con PeerJS. Espera un segundo e inténtalo de nuevo.');
         }
       });
-    } catch (err) {
-      stopSharing(false);
-      setPcStatus('error');
-      setPcError(err instanceof Error ? err.message : 'No se pudo iniciar la transmisión.');
-    }
+    };
+
+    attemptConnection('all');
   };
 
   const toggleMute = () => {
@@ -1127,19 +1246,21 @@ export function App() {
           ref={videoRef}
           autoPlay
           playsInline
+          disablePictureInPicture
           muted={isMuted}
+          style={{ transform: 'translateZ(0)' }}
           className={`h-full w-full ${fitMode === 'cover' ? 'object-cover' : 'object-contain'}`}
         />
 
         {showStats && stats && (
-          <div className="fixed top-4 left-4 rounded-xl border border-white/15 bg-black/75 px-3 py-2 font-mono text-xs text-slate-200 backdrop-blur-md">
+          <div className="fixed top-4 left-4 rounded-xl border border-white/15 bg-black/80 px-3 py-2 font-mono text-xs text-slate-200">
             <span>
               {stats.width > 0 ? `${stats.width}×${stats.height}` : 'Esperando vídeo'} · {stats.fps} fps · {stats.mbps} Mbps · {stats.route}
             </span>
           </div>
         )}
 
-        <div className="fixed right-4 bottom-4 flex flex-wrap items-center justify-end gap-2 rounded-xl border border-white/15 bg-black/75 p-2 backdrop-blur-md">
+        <div className="fixed right-4 bottom-4 flex flex-wrap items-center justify-end gap-2 rounded-xl border border-white/15 bg-black/80 p-2">
           <button
             type="button"
             onClick={toggleMute}
@@ -1170,7 +1291,7 @@ export function App() {
           </button>
           <button
             type="button"
-            onClick={() => clearTvSession(true)}
+            onClick={() => clearTvSession(true, 'Desconectado manualmente.')}
             className="rounded-lg bg-red-600 px-3 py-2 text-xs font-medium text-white transition hover:bg-red-500 sm:text-sm"
           >
             Desconectar
@@ -1190,7 +1311,7 @@ export function App() {
           <p className="text-xs text-slate-400">
             TV, PC y móvil ·{' '}
             <span className={turnActive ? 'text-emerald-400' : 'text-amber-400'}>
-              {turnActive ? 'TURN activo (cualquier red)' : 'Solo P2P directo (sin TURN)'}
+              {turnActive ? 'TURN activo (cualquier red)' : 'Solo P2P directo (mismo Wi-Fi)'}
             </span>
           </p>
         </div>
@@ -1210,19 +1331,14 @@ export function App() {
       {showTurnPanel && (
         <div className="mx-auto max-w-5xl px-4 pt-4 sm:px-6">
           <div className="rounded-2xl border border-slate-700 bg-[#151b26] p-5 shadow-xl">
-            <h2 className="text-sm font-semibold text-white">
-              Servidor TURN (para conectar entre distintos Wi-Fi, 4G/5G o routers con bloqueo)
-            </h2>
+            <h2 className="text-sm font-semibold text-white">Servidor TURN (opcional)</h2>
             <p className="mt-1 text-xs text-slate-400">
-              Pega credenciales de Cloudflare Realtime TURN o Metered.ca (se guardan en este dispositivo). Para que se apliquen a todos los dispositivos automáticamente, pégalas en{' '}
-              <code className="text-slate-200">STATIC_TURN_SERVERS</code> dentro de{' '}
-              <code className="text-slate-200">src/App.tsx</code>.
+              Solo necesario si usas redes Wi-Fi distintas o 4G/5G. Pega URLs separadas por comas.
             </p>
-
             <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-3">
               <input
                 type="text"
-                placeholder="turn:servidor:3478?transport=udp"
+                placeholder="turn:servidor:80, turns:servidor:443?transport=tcp"
                 value={turnDraft.url}
                 onChange={(e) => setTurnDraft((d) => ({ ...d, url: e.target.value }))}
                 style={{ colorScheme: 'dark' }}
@@ -1245,7 +1361,6 @@ export function App() {
                 className="rounded-lg border border-slate-700 bg-[#0b0f17] px-3 py-2 text-xs text-white outline-none focus:border-slate-400"
               />
             </div>
-
             <div className="mt-4 flex flex-wrap gap-2">
               <button
                 type="button"
@@ -1322,6 +1437,10 @@ export function App() {
               )}
             </div>
 
+            <p className="mt-3 rounded-lg border border-slate-800/90 bg-[#0b0f17] px-3 py-2 font-mono text-xs text-slate-300">
+              Estado: {tvDiag}
+            </p>
+
             {tvStatus === 'ready' && tvCode && (
               <div className="mt-4 flex flex-wrap gap-2">
                 <button
@@ -1358,7 +1477,7 @@ export function App() {
 
             {!supportsScreenCapture && (
               <div className="mt-4 rounded-xl border border-amber-900/80 bg-amber-950/50 px-4 py-3 text-xs text-amber-200">
-                Este navegador no permite emitir pantalla (habitual en móviles iOS/Android). Úsalo como receptor o abre la web en un PC con Chrome, Edge o Firefox para emitir.
+                Este navegador no permite emitir pantalla (habitual en móviles iOS/Android). Úsalo como receptor o abre la web en un PC para emitir.
               </div>
             )}
 
@@ -1391,7 +1510,7 @@ export function App() {
             />
 
             <label htmlFor="quality-select" className="mt-4 block text-sm font-medium text-slate-300">
-              Calidad y códec
+              Calidad y FPS
             </label>
             <select
               id="quality-select"
@@ -1408,16 +1527,45 @@ export function App() {
               ))}
             </select>
 
-            <label className="mt-3 flex cursor-pointer items-center gap-2 text-xs text-slate-300">
-              <input
-                type="checkbox"
-                checked={includeAudio}
-                disabled={pcStatus === 'connecting' || pcStatus === 'retrying' || pcStatus === 'sharing'}
-                onChange={(e) => setIncludeAudio(e.target.checked)}
-                className="h-4 w-4 accent-white"
-              />
-              Incluir audio del sistema o pestaña (si el navegador lo permite)
+            <label htmlFor="codec-select" className="mt-3 block text-sm font-medium text-slate-300">
+              Códec de vídeo
             </label>
+            <select
+              id="codec-select"
+              value={codecPref}
+              disabled={pcStatus === 'connecting' || pcStatus === 'retrying' || pcStatus === 'sharing'}
+              style={{ colorScheme: 'dark' }}
+              onChange={(e) => setCodecPref(e.target.value as CodecPref)}
+              className="mt-1.5 w-full rounded-xl border border-slate-700 bg-[#0b0f17] px-3 py-2.5 text-sm text-white outline-none focus:border-slate-400 disabled:opacity-60"
+            >
+              <option value="h264-baseline">H.264 Baseline (más compatible en Smart TV)</option>
+              <option value="auto">Automático (a veces da más FPS en PC/móvil)</option>
+              <option value="vp8">VP8 (alternativa fluida si falla H.264)</option>
+            </select>
+
+            <div className="mt-3 space-y-2">
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={includeAudio}
+                  disabled={pcStatus === 'connecting' || pcStatus === 'retrying' || pcStatus === 'sharing'}
+                  onChange={(e) => setIncludeAudio(e.target.checked)}
+                  className="h-4 w-4 accent-white"
+                />
+                Incluir audio (déjalo desmarcado para probar en TV)
+              </label>
+
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={boostSdp}
+                  disabled={pcStatus === 'connecting' || pcStatus === 'retrying' || pcStatus === 'sharing'}
+                  onChange={(e) => setBoostSdp(e.target.checked)}
+                  className="h-4 w-4 accent-white"
+                />
+                Forzar arranque de bitrate por SDP (solo PC/móvil; desmarcado para TV)
+              </label>
+            </div>
 
             {pcError && (
               <div className="mt-4 rounded-xl border border-red-900/80 bg-red-950/60 px-4 py-3 text-sm text-red-300">
@@ -1427,13 +1575,13 @@ export function App() {
 
             {pcStatus === 'connecting' && (
               <div className="mt-4 rounded-xl border border-slate-700 bg-slate-800/70 px-4 py-3 text-sm text-slate-200">
-                Negociando conexión directa / TURN...
+                Conectando por P2P directo...
               </div>
             )}
 
             {pcStatus === 'retrying' && (
               <div className="mt-4 rounded-xl border border-amber-800 bg-amber-950/60 px-4 py-3 text-sm text-amber-200">
-                Reintentando conexión ICE automáticamente...
+                Reintentando por TURN...
               </div>
             )}
 
@@ -1464,7 +1612,7 @@ export function App() {
           </div>
 
           <p className="mt-8 text-sm text-slate-400">
-            Funciona entre TV, PC y móvil. Con TURN activo no importa el Wi-Fi ni si usas datos móviles.
+            Para exprimir FPS, prueba 1080p · 60 fps Fluido o 720p · 60 fps con H.264 Baseline o Automático.
           </p>
         </section>
       </main>
