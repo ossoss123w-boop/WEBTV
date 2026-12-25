@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type RefObject,
+} from 'react';
 
 interface PeerError {
   type: string;
@@ -56,6 +62,15 @@ interface VideoWithWebkit extends HTMLVideoElement {
   webkitEnterFullscreen?: () => void;
 }
 
+interface ReceiverWithLatency extends RTCRtpReceiver {
+  playoutDelayHint?: number;
+  jitterBufferTarget?: number | null;
+}
+
+interface EncodingWithPriority extends RTCRtpEncodingParameters {
+  networkPriority?: 'very-low' | 'low' | 'medium' | 'high';
+}
+
 interface CustomTurnConfig {
   url: string;
   username: string;
@@ -67,6 +82,7 @@ interface StreamStats {
   height: number;
   fps: number;
   mbps: number;
+  codec: string;
   route: string;
 }
 
@@ -96,12 +112,14 @@ const DEFAULT_STUN_SERVERS: RTCIceServer[] = [
 const STATIC_TURN_SERVERS: RTCIceServer[] = [];
 
 type QualityPresetId =
+  | '1080p60-gaming'
   | '1080p60-fluido'
   | '720p60-ultra'
   | '1080p60-nitido'
   | '1080p30-tv';
 
-type CodecPref = 'h264-baseline' | 'auto' | 'vp8';
+type CodecPref = 'h264-baseline' | 'h264-high' | 'auto' | 'vp8';
+type LatencyMode = 'smooth' | 'gaming' | 'auto';
 
 interface QualityPreset {
   id: QualityPresetId;
@@ -115,62 +133,87 @@ interface QualityPreset {
   maxFps: number;
   degradation: 'maintain-resolution' | 'maintain-framerate';
   contentHint: 'detail' | 'motion';
+  lockResolution: boolean;
 }
 
 const QUALITY_PRESETS: QualityPreset[] = [
   {
-    id: '1080p60-fluido',
-    label: '1080p · 60 fps Fluido (Recomendado)',
-    hint: 'Hasta 10 Mbps · prioriza 60 fps reales',
+    id: '1080p60-gaming',
+    label: '1080p · 60 fps Gaming Ultra (LAN)',
+    hint: 'Hasta 20 Mbps · máxima calidad + 60 fps fluidos',
     maxWidth: 1920,
     maxHeight: 1080,
-    maxBitrate: 10_000_000,
-    startBitrateKbps: 5_000,
-    minBitrateKbps: 500,
+    maxBitrate: 20_000_000,
+    startBitrateKbps: 12_000,
+    minBitrateKbps: 3_000,
     maxFps: 60,
     degradation: 'maintain-framerate',
     contentHint: 'motion',
+    lockResolution: false,
+  },
+  {
+    id: '1080p60-fluido',
+    label: '1080p · 60 fps Fluido',
+    hint: 'Hasta 12 Mbps · equilibrado para Wi-Fi normal',
+    maxWidth: 1920,
+    maxHeight: 1080,
+    maxBitrate: 12_000_000,
+    startBitrateKbps: 6_500,
+    minBitrateKbps: 1_000,
+    maxFps: 60,
+    degradation: 'maintain-framerate',
+    contentHint: 'motion',
+    lockResolution: false,
   },
   {
     id: '720p60-ultra',
     label: '720p · 60 fps Máxima Fluidez',
-    hint: 'Hasta 6 Mbps · ideal para PC modesto y TV lenta',
+    hint: 'Hasta 8 Mbps · cero tirones si el PC/TV va justo',
     maxWidth: 1280,
     maxHeight: 720,
-    maxBitrate: 6_000_000,
-    startBitrateKbps: 3_500,
-    minBitrateKbps: 500,
+    maxBitrate: 8_000_000,
+    startBitrateKbps: 4_500,
+    minBitrateKbps: 800,
     maxFps: 60,
     degradation: 'maintain-framerate',
     contentHint: 'motion',
+    lockResolution: false,
   },
   {
     id: '1080p60-nitido',
     label: '1080p · 60 fps Texto Nítido',
-    hint: 'Hasta 14 Mbps · prioriza definición sobre FPS',
+    hint: 'Hasta 18 Mbps · no baja resolución (ideal escritorio)',
     maxWidth: 1920,
     maxHeight: 1080,
-    maxBitrate: 14_000_000,
-    startBitrateKbps: 8_000,
-    minBitrateKbps: 1_500,
+    maxBitrate: 18_000_000,
+    startBitrateKbps: 10_000,
+    minBitrateKbps: 2_500,
     maxFps: 60,
     degradation: 'maintain-resolution',
     contentHint: 'detail',
+    lockResolution: true,
   },
   {
     id: '1080p30-tv',
     label: '1080p · 30 fps Estable (Bajo CPU)',
-    hint: 'Hasta 5 Mbps · más ligero para Smart TV',
+    hint: 'Hasta 6 Mbps · más ligero para Smart TV',
     maxWidth: 1920,
     maxHeight: 1080,
-    maxBitrate: 5_000_000,
-    startBitrateKbps: 2_500,
-    minBitrateKbps: 400,
+    maxBitrate: 6_000_000,
+    startBitrateKbps: 3_000,
+    minBitrateKbps: 500,
     maxFps: 30,
     degradation: 'maintain-resolution',
     contentHint: 'detail',
+    lockResolution: true,
   },
 ];
+
+const LATENCY_LABELS: Record<LatencyMode, string> = {
+  smooth: 'Buffer: Suave (40 ms)',
+  gaming: 'Buffer: Gaming (10 ms)',
+  auto: 'Buffer: Auto',
+};
 
 type TvStatus = 'loading' | 'ready' | 'receiving' | 'error';
 type PcStatus = 'idle' | 'connecting' | 'retrying' | 'sharing' | 'error';
@@ -386,20 +429,33 @@ function applyCodecPreference(pc: RTCPeerConnection, pref: CodecPref): void {
 
     let reordered: typeof caps.codecs = [];
 
-    if (pref === 'h264-baseline') {
+    if (pref === 'h264-baseline' || pref === 'h264-high') {
       const h264 = caps.codecs.filter((c) => c.mimeType.toLowerCase() === 'video/h264');
       if (h264.length === 0) return;
 
+      const isMode1 = (c: (typeof h264)[number]) =>
+        (c.sdpFmtpLine || '').toLowerCase().includes('packetization-mode=1');
+
+      const high = h264.filter((c) => {
+        const f = (c.sdpFmtpLine || '').toLowerCase();
+        return isMode1(c) && (f.includes('profile-level-id=6400') || f.includes('profile-level-id=4d00'));
+      });
       const baseline = h264.filter((c) => {
         const f = (c.sdpFmtpLine || '').toLowerCase();
-        return f.includes('packetization-mode=1') && (f.includes('42e01f') || f.includes('42001f'));
+        return isMode1(c) && (f.includes('42e01f') || f.includes('42001f'));
       });
       const mode1Rest = h264.filter(
-        (c) => !baseline.includes(c) && (c.sdpFmtpLine || '').toLowerCase().includes('packetization-mode=1'),
+        (c) => !high.includes(c) && !baseline.includes(c) && isMode1(c),
       );
-      const otherH264 = h264.filter((c) => !baseline.includes(c) && !mode1Rest.includes(c));
+      const otherH264 = h264.filter(
+        (c) => !high.includes(c) && !baseline.includes(c) && !mode1Rest.includes(c),
+      );
       const nonH264 = caps.codecs.filter((c) => c.mimeType.toLowerCase() !== 'video/h264');
-      reordered = [...baseline, ...mode1Rest, ...otherH264, ...nonH264];
+
+      reordered =
+        pref === 'h264-high'
+          ? [...high, ...baseline, ...mode1Rest, ...otherH264, ...nonH264]
+          : [...baseline, ...high, ...mode1Rest, ...otherH264, ...nonH264];
     } else if (pref === 'vp8') {
       const vp8 = caps.codecs.filter((c) => c.mimeType.toLowerCase() === 'video/vp8');
       if (vp8.length === 0) return;
@@ -422,28 +478,77 @@ function applyCodecPreference(pc: RTCPeerConnection, pref: CodecPref): void {
   }
 }
 
-async function tuneVideoSender(pc: RTCPeerConnection, preset: QualityPreset): Promise<void> {
+async function tuneSenders(pc: RTCPeerConnection, preset: QualityPreset): Promise<void> {
   try {
-    const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
-    if (!sender) return;
-    const params = sender.getParameters() as RTCRtpSendParameters & {
-      degradationPreference?: 'maintain-framerate' | 'maintain-resolution' | 'balanced';
-    };
-    if (!params.encodings || params.encodings.length === 0) {
-      params.encodings = [{}];
+    const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
+    if (videoSender) {
+      const params = videoSender.getParameters() as RTCRtpSendParameters & {
+        degradationPreference?: 'maintain-framerate' | 'maintain-resolution' | 'balanced';
+      };
+      if (!params.encodings || params.encodings.length === 0) {
+        params.encodings = [{}];
+      }
+      const enc = params.encodings[0] as EncodingWithPriority;
+      enc.maxBitrate = preset.maxBitrate;
+      enc.maxFramerate = preset.maxFps;
+      enc.priority = 'high';
+      enc.networkPriority = 'high';
+      if (preset.lockResolution) {
+        enc.scaleResolutionDownBy = 1;
+      } else {
+        delete enc.scaleResolutionDownBy;
+      }
+      params.degradationPreference = preset.degradation;
+      await videoSender.setParameters(params);
     }
-    params.encodings[0].maxBitrate = preset.maxBitrate;
-    params.encodings[0].maxFramerate = preset.maxFps;
-    params.encodings[0].priority = 'high';
-    if (preset.degradation === 'maintain-resolution') {
-      params.encodings[0].scaleResolutionDownBy = 1;
-    } else {
-      delete params.encodings[0].scaleResolutionDownBy;
-    }
-    params.degradationPreference = preset.degradation;
-    await sender.setParameters(params);
   } catch {
-    // Ignorar si el navegador limita setParameters
+    // Ignorar si el navegador limita setParameters de vídeo
+  }
+
+  try {
+    const audioSender = pc.getSenders().find((s) => s.track?.kind === 'audio');
+    if (audioSender) {
+      const params = audioSender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) {
+        params.encodings = [{}];
+      }
+      const enc = params.encodings[0] as EncodingWithPriority;
+      enc.maxBitrate = 192_000;
+      enc.priority = 'high';
+      enc.networkPriority = 'high';
+      await audioSender.setParameters(params);
+    }
+  } catch {
+    // Ignorar si el navegador limita setParameters de audio
+  }
+}
+
+function applySingleReceiverTuning(receiver: RTCRtpReceiver, mode: LatencyMode): void {
+  const rx = receiver as ReceiverWithLatency;
+  try {
+    if (mode === 'gaming') {
+      if ('playoutDelayHint' in rx) rx.playoutDelayHint = 0.01;
+      if ('jitterBufferTarget' in rx) rx.jitterBufferTarget = 10;
+    } else if (mode === 'smooth') {
+      if ('playoutDelayHint' in rx) rx.playoutDelayHint = 0.04;
+      if ('jitterBufferTarget' in rx) rx.jitterBufferTarget = 40;
+    } else {
+      if ('playoutDelayHint' in rx) rx.playoutDelayHint = undefined;
+      if ('jitterBufferTarget' in rx) rx.jitterBufferTarget = null;
+    }
+  } catch {
+    // Ignorar si la versión de VIDAA no soporta estas propiedades
+  }
+}
+
+function applyReceiverTuning(pc: RTCPeerConnection | undefined, mode: LatencyMode): void {
+  if (!pc) return;
+  try {
+    pc.getReceivers().forEach((receiver) => {
+      applySingleReceiverTuning(receiver, mode);
+    });
+  } catch {
+    // Ignorar
   }
 }
 
@@ -452,6 +557,94 @@ function mapRouteLabel(localType?: string, remoteType?: string): string {
   if (localType === 'host' && remoteType === 'host') return 'Red local P2P';
   if (localType || remoteType) return 'Directo P2P';
   return 'Conectando';
+}
+
+interface TvStatsBadgeProps {
+  callRef: RefObject<PeerMediaConnection | null>;
+  visible: boolean;
+}
+
+// Componente aislado para que actualizar fps/Mbps cada 2 s no redibuje el <video> en la TV
+function TvStatsBadge({ callRef, visible }: TvStatsBadgeProps) {
+  const [stats, setStats] = useState<StreamStats | null>(null);
+
+  useEffect(() => {
+    if (!visible) return;
+    let prevBytes = 0;
+    let prevTs = 0;
+
+    const interval = window.setInterval(async () => {
+      const pc = callRef.current?.peerConnection;
+      if (!pc) return;
+      try {
+        const report = await pc.getStats();
+        let width = 0;
+        let height = 0;
+        let fps = 0;
+        let mbps = 0;
+        let codecId = '';
+        let localId = '';
+        let remoteId = '';
+        const candidates = new Map<string, string>();
+        const codecs = new Map<string, string>();
+
+        report.forEach((stat) => {
+          const item = stat as unknown as Record<string, unknown>;
+          if (item.type === 'inbound-rtp' && item.kind === 'video') {
+            width = Number(item.frameWidth || 0);
+            height = Number(item.frameHeight || 0);
+            fps = Math.round(Number(item.framesPerSecond || 0));
+            codecId = String(item.codecId || '');
+            const bytes = Number(item.bytesReceived || 0);
+            const ts = Number(item.timestamp || 0);
+            if (prevTs > 0 && ts > prevTs && bytes >= prevBytes) {
+              mbps = ((bytes - prevBytes) * 8) / ((ts - prevTs) / 1000) / 1_000_000;
+            }
+            prevBytes = bytes;
+            prevTs = ts;
+          } else if (item.type === 'codec') {
+            const mime = String(item.mimeType || '').replace(/^video\//i, '').toUpperCase();
+            if (mime) codecs.set(String(item.id || ''), mime);
+          } else if (
+            item.type === 'candidate-pair' &&
+            item.state === 'succeeded' &&
+            (item.nominated === true || !localId)
+          ) {
+            localId = String(item.localCandidateId || '');
+            remoteId = String(item.remoteCandidateId || '');
+          } else if (item.type === 'local-candidate' || item.type === 'remote-candidate') {
+            candidates.set(String(item.id || ''), String(item.candidateType || ''));
+          }
+        });
+
+        setStats({
+          width,
+          height,
+          fps,
+          mbps: Number(mbps.toFixed(1)),
+          codec: codecs.get(codecId) || '',
+          route: mapRouteLabel(candidates.get(localId), candidates.get(remoteId)),
+        });
+      } catch {
+        // Ignorar si se está cerrando
+      }
+    }, 2000);
+
+    return () => {
+      window.clearInterval(interval);
+    };
+  }, [callRef, visible]);
+
+  if (!visible || !stats) return null;
+
+  return (
+    <div className="fixed top-4 left-4 rounded-xl border border-white/15 bg-black/80 px-3 py-2 font-mono text-xs text-slate-200">
+      <span>
+        {stats.width > 0 ? `${stats.width}×${stats.height}` : 'Esperando vídeo'} · {stats.fps} fps · {stats.mbps} Mbps
+        {stats.codec ? ` · ${stats.codec}` : ''} · {stats.route}
+      </span>
+    </div>
+  );
 }
 
 export function App() {
@@ -471,17 +664,19 @@ export function App() {
   const [hasVideoFrame, setHasVideoFrame] = useState<boolean>(false);
   const [tvRetry, setTvRetry] = useState<number>(0);
   const [linkCopied, setLinkCopied] = useState<boolean>(false);
-  const [isMuted, setIsMuted] = useState<boolean>(true);
+  const [isMuted, setIsMuted] = useState<boolean>(false);
+  const [autoplayBlocked, setAutoplayBlocked] = useState<boolean>(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [fitMode, setFitMode] = useState<'contain' | 'cover'>('contain');
+  const [latencyMode, setLatencyMode] = useState<LatencyMode>('smooth');
   const [showStats, setShowStats] = useState<boolean>(true);
-  const [stats, setStats] = useState<StreamStats | null>(null);
+  const [controlsVisible, setControlsVisible] = useState<boolean>(true);
 
   const [inputCode, setInputCode] = useState<string>(initialUrlCode);
-  const [qualityId, setQualityId] = useState<QualityPresetId>('1080p60-fluido');
+  const [qualityId, setQualityId] = useState<QualityPresetId>('1080p60-gaming');
   const [codecPref, setCodecPref] = useState<CodecPref>('h264-baseline');
   const [boostSdp, setBoostSdp] = useState<boolean>(false);
-  const [includeAudio, setIncludeAudio] = useState<boolean>(false);
+  const [includeAudio, setIncludeAudio] = useState<boolean>(true);
   const [pcStatus, setPcStatus] = useState<PcStatus>('idle');
   const [pcError, setPcError] = useState<string>('');
   const [pcDiag, setPcDiag] = useState<string>('');
@@ -494,16 +689,27 @@ export function App() {
   const tvCallFailedRef = useRef<boolean>(false);
   const remoteStreamRef = useRef<MediaStream | null>(null);
   const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
+  const isMutedRef = useRef<boolean>(false);
+  const latencyModeRef = useRef<LatencyMode>('smooth');
 
   const pcPeerRef = useRef<PeerInstance | null>(null);
   const pcCallRef = useRef<PeerMediaConnection | null>(null);
   const pcConnRef = useRef<PeerDataConnection | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const pcRetryTimerRef = useRef<number | null>(null);
-  const pcTuneTimerRef = useRef<number | null>(null);
+  const pcTuneTimersRef = useRef<number[]>([]);
 
   const videoRef = useRef<VideoWithWebkit | null>(null);
   const videoContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    isMutedRef.current = isMuted;
+  }, [isMuted]);
+
+  useEffect(() => {
+    latencyModeRef.current = latencyMode;
+    applyReceiverTuning(tvCallRef.current?.peerConnection, latencyMode);
+  }, [latencyMode]);
 
   const supportsScreenCapture =
     typeof navigator !== 'undefined' &&
@@ -538,7 +744,8 @@ export function App() {
         videoRef.current.srcObject = null;
       }
       setHasVideoFrame(false);
-      setStats(null);
+      setAutoplayBlocked(false);
+      setControlsVisible(true);
       if (diagMessage) {
         setTvDiag(diagMessage);
       }
@@ -551,62 +758,88 @@ export function App() {
     [releaseWakeLock],
   );
 
-  const stopSharing = useCallback((notifyTv = true, keepError = false) => {
-    if (pcRetryTimerRef.current !== null) {
-      window.clearTimeout(pcRetryTimerRef.current);
-      pcRetryTimerRef.current = null;
-    }
-    if (pcTuneTimerRef.current !== null) {
-      window.clearTimeout(pcTuneTimerRef.current);
-      pcTuneTimerRef.current = null;
-    }
+  const clearTuneTimers = useCallback(() => {
+    pcTuneTimersRef.current.forEach((id) => window.clearTimeout(id));
+    pcTuneTimersRef.current = [];
+  }, []);
 
-    const oldConn = pcConnRef.current;
-    const oldCall = pcCallRef.current;
-    const oldPeer = pcPeerRef.current;
-    const oldStream = localStreamRef.current;
-
-    pcConnRef.current = null;
-    pcCallRef.current = null;
-    pcPeerRef.current = null;
-    localStreamRef.current = null;
-
-    if (notifyTv && oldConn) {
-      try {
-        oldConn.send({ type: 'stop' });
-      } catch {
-        // Ignorar
+  const stopSharing = useCallback(
+    (notifyTv = true, keepError = false) => {
+      if (pcRetryTimerRef.current !== null) {
+        window.clearTimeout(pcRetryTimerRef.current);
+        pcRetryTimerRef.current = null;
       }
-    }
+      clearTuneTimers();
 
-    if (oldStream) {
-      oldStream.getTracks().forEach((track) => {
-        track.onended = null;
-        track.stop();
+      const oldConn = pcConnRef.current;
+      const oldCall = pcCallRef.current;
+      const oldPeer = pcPeerRef.current;
+      const oldStream = localStreamRef.current;
+
+      pcConnRef.current = null;
+      pcCallRef.current = null;
+      pcPeerRef.current = null;
+      localStreamRef.current = null;
+
+      if (notifyTv && oldConn) {
+        try {
+          oldConn.send({ type: 'stop' });
+        } catch {
+          // Ignorar
+        }
+      }
+
+      if (oldStream) {
+        oldStream.getTracks().forEach((track) => {
+          track.onended = null;
+          track.stop();
+        });
+      }
+
+      if (oldCall) {
+        oldCall.close();
+      }
+
+      if (oldConn || oldPeer) {
+        window.setTimeout(
+          () => {
+            oldConn?.close();
+            if (oldPeer && !oldPeer.destroyed) {
+              oldPeer.destroy();
+            }
+          },
+          notifyTv ? 150 : 0,
+        );
+      }
+
+      if (!keepError) {
+        setPcStatus('idle');
+        setPcError('');
+      }
+      setPcRoute('');
+    },
+    [clearTuneTimers],
+  );
+
+  const tryPlayUnmutedFirst = useCallback((video: HTMLVideoElement, wantMuted: boolean) => {
+    video.muted = wantMuted;
+    video.volume = 1;
+    video
+      .play()
+      .then(() => {
+        if (!wantMuted) {
+          setAutoplayBlocked(false);
+        }
+      })
+      .catch(() => {
+        if (!wantMuted) {
+          setAutoplayBlocked(true);
+          setIsMuted(true);
+          isMutedRef.current = true;
+          video.muted = true;
+          video.play().catch(() => {});
+        }
       });
-    }
-
-    if (oldCall) {
-      oldCall.close();
-    }
-
-    if (oldConn || oldPeer) {
-      window.setTimeout(
-        () => {
-          oldConn?.close();
-          if (oldPeer && !oldPeer.destroyed) {
-            oldPeer.destroy();
-          }
-        },
-        notifyTv ? 150 : 0,
-      );
-    }
-
-    if (!keepError) {
-      setPcStatus('idle');
-      setPcError('');
-    }
-    setPcRoute('');
   }, []);
 
   // Receptor (TV, PC y móvil)
@@ -646,10 +879,15 @@ export function App() {
               };
             }
           });
+          applyReceiverTuning(call.peerConnection, latencyModeRef.current);
           setTvStatus('receiving');
-          if (videoRef.current && videoRef.current.srcObject !== target) {
-            videoRef.current.srcObject = target;
-            videoRef.current.play().catch(() => {});
+          if (videoRef.current) {
+            if (videoRef.current.srcObject !== target) {
+              videoRef.current.srcObject = target;
+            }
+            if (videoRef.current.paused) {
+              tryPlayUnmutedFirst(videoRef.current, isMutedRef.current);
+            }
           }
         };
 
@@ -706,7 +944,9 @@ export function App() {
             tvCallFailedRef.current = false;
             remoteStreamRef.current = null;
             setHasVideoFrame(false);
-            setIsMuted(true);
+            setAutoplayBlocked(false);
+            setIsMuted(false);
+            isMutedRef.current = false;
             setTvDiag('Llamada recibida · negociando ICE...');
 
             call.answer();
@@ -717,6 +957,7 @@ export function App() {
 
             const pc = call.peerConnection;
             if (pc) {
+              applyReceiverTuning(pc, latencyModeRef.current);
               const localEvents = emptySummary();
               const refreshDiag = (prefix?: string) => {
                 if (tvCallRef.current !== call) return;
@@ -739,10 +980,16 @@ export function App() {
                   clearTvSession(false, finalDiag);
                   return;
                 }
+                if (state === 'connected' || state === 'completed') {
+                  applyReceiverTuning(pc, latencyModeRef.current);
+                }
                 refreshDiag();
               });
 
               pc.addEventListener('track', (ev) => {
+                if (ev.receiver) {
+                  applySingleReceiverTuning(ev.receiver, latencyModeRef.current);
+                }
                 if (ev.streams && ev.streams[0]) {
                   attachRemoteStream(ev.streams[0], call);
                 } else if (ev.track) {
@@ -836,18 +1083,16 @@ export function App() {
         tvPeerRef.current = null;
       }
     };
-  }, [tvRetry, turnConfig, clearTvSession]);
+  }, [tvRetry, turnConfig, clearTvSession, tryPlayUnmutedFirst]);
 
+  // Al pasar a receiving, arranca el <video> sin silenciar y activa WakeLock
   useEffect(() => {
+    if (tvStatus !== 'receiving') return;
     const video = videoRef.current;
-    if (tvStatus !== 'receiving' || !video || !remoteStreamRef.current) return;
-    video.srcObject = remoteStreamRef.current;
-    video.muted = isMuted;
-    video.play().catch(() => {
-      setIsMuted(true);
-      video.muted = true;
-      video.play().catch(() => {});
-    });
+    if (video && remoteStreamRef.current) {
+      video.srcObject = remoteStreamRef.current;
+      tryPlayUnmutedFirst(video, isMutedRef.current);
+    }
 
     const nav = navigator as Navigator & {
       wakeLock?: { request(type: 'screen'): Promise<WakeLockSentinelLike> };
@@ -860,72 +1105,74 @@ export function App() {
         })
         .catch(() => {});
     }
-  }, [tvStatus, isMuted]);
 
-  // Lectura cada 2 s para no cargar el CPU de la Smart TV
-  useEffect(() => {
-    if (tvStatus !== 'receiving') return;
-    let prevBytes = 0;
-    let prevTs = 0;
-
-    const interval = window.setInterval(async () => {
-      const pc = tvCallRef.current?.peerConnection;
-      if (!pc) return;
-      try {
-        const report = await pc.getStats();
-        let width = 0;
-        let height = 0;
-        let fps = 0;
-        let mbps = 0;
-        let localId = '';
-        let remoteId = '';
-        const candidates = new Map<string, string>();
-
-        report.forEach((stat) => {
-          const item = stat as unknown as Record<string, unknown>;
-          if (item.type === 'inbound-rtp' && item.kind === 'video') {
-            width = Number(item.frameWidth || 0);
-            height = Number(item.frameHeight || 0);
-            fps = Math.round(Number(item.framesPerSecond || 0));
-            const bytes = Number(item.bytesReceived || 0);
-            const ts = Number(item.timestamp || 0);
-            if (prevTs > 0 && ts > prevTs && bytes >= prevBytes) {
-              mbps = ((bytes - prevBytes) * 8) / ((ts - prevTs) / 1000) / 1_000_000;
-            }
-            prevBytes = bytes;
-            prevTs = ts;
-          } else if (
-            item.type === 'candidate-pair' &&
-            item.state === 'succeeded' &&
-            (item.nominated === true || !localId)
-          ) {
-            localId = String(item.localCandidateId || '');
-            remoteId = String(item.remoteCandidateId || '');
-          } else if (item.type === 'local-candidate' || item.type === 'remote-candidate') {
-            candidates.set(String(item.id || ''), String(item.candidateType || ''));
-          }
-        });
-
-        if (width > 0 && height > 0) {
-          setHasVideoFrame(true);
-        }
-
-        setStats({
-          width,
-          height,
-          fps,
-          mbps: Number(mbps.toFixed(1)),
-          route: mapRouteLabel(candidates.get(localId), candidates.get(remoteId)),
-        });
-      } catch {
-        // Ignorar si se está cerrando
+    const frameCheck = window.setInterval(() => {
+      if (videoRef.current && videoRef.current.videoWidth > 0) {
+        setHasVideoFrame(true);
+        window.clearInterval(frameCheck);
       }
-    }, 2000);
+    }, 400);
 
     return () => {
-      window.clearInterval(interval);
+      window.clearInterval(frameCheck);
     };
-  }, [tvStatus]);
+  }, [tvStatus, tryPlayUnmutedFirst]);
+
+  // Si VIDAA bloqueó el audio automático, cualquier toque o tecla del mando lo desbloquea
+  useEffect(() => {
+    if (tvStatus !== 'receiving' || !autoplayBlocked) return;
+
+    const unlockAudio = (ev: Event) => {
+      const target = ev.target as HTMLElement | null;
+      if (target?.closest('[data-mute-toggle]')) return;
+      const video = videoRef.current;
+      if (!video) return;
+      video.muted = false;
+      video.volume = 1;
+      video
+        .play()
+        .then(() => {
+          setIsMuted(false);
+          isMutedRef.current = false;
+          setAutoplayBlocked(false);
+        })
+        .catch(() => {});
+    };
+
+    window.addEventListener('pointerdown', unlockAudio);
+    window.addEventListener('keydown', unlockAudio);
+    return () => {
+      window.removeEventListener('pointerdown', unlockAudio);
+      window.removeEventListener('keydown', unlockAudio);
+    };
+  }, [tvStatus, autoplayBlocked]);
+
+  // Auto-ocultar botones en la tele tras 5 s sin actividad (ideal para jugar)
+  useEffect(() => {
+    if (tvStatus !== 'receiving' || !hasVideoFrame) return;
+    if (autoplayBlocked) {
+      setControlsVisible(true);
+      return;
+    }
+
+    let hideTimer = window.setTimeout(() => setControlsVisible(false), 5000);
+    const wake = () => {
+      setControlsVisible(true);
+      window.clearTimeout(hideTimer);
+      hideTimer = window.setTimeout(() => setControlsVisible(false), 5000);
+    };
+
+    window.addEventListener('mousemove', wake);
+    window.addEventListener('pointerdown', wake);
+    window.addEventListener('keydown', wake);
+
+    return () => {
+      window.clearTimeout(hideTimer);
+      window.removeEventListener('mousemove', wake);
+      window.removeEventListener('pointerdown', wake);
+      window.removeEventListener('keydown', wake);
+    };
+  }, [tvStatus, hasVideoFrame, autoplayBlocked]);
 
   useEffect(() => {
     const onFsChange = () => {
@@ -1013,26 +1260,43 @@ export function App() {
         frameRate: { ideal: preset.maxFps, max: preset.maxFps },
       };
 
+      const hifiAudioConstraints: MediaTrackConstraints = {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+        channelCount: { ideal: 2 },
+        sampleRate: { ideal: 48000 },
+      };
+
       try {
         stream = await navigator.mediaDevices.getDisplayMedia({
           video: videoConstraints,
-          audio: includeAudio
-            ? {
-                echoCancellation: false,
-                noiseSuppression: false,
-                autoGainControl: false,
-              }
-            : false,
+          audio: includeAudio ? hifiAudioConstraints : false,
         });
       } catch (firstErr) {
         const name = firstErr instanceof DOMException ? firstErr.name : '';
         if (!includeAudio || name === 'NotAllowedError' || name === 'AbortError') {
           throw firstErr;
         }
-        stream = await navigator.mediaDevices.getDisplayMedia({
-          video: videoConstraints,
-          audio: false,
-        });
+        try {
+          stream = await navigator.mediaDevices.getDisplayMedia({
+            video: videoConstraints,
+            audio: {
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: false,
+            },
+          });
+        } catch (secondErr) {
+          const secondName = secondErr instanceof DOMException ? secondErr.name : '';
+          if (secondName === 'NotAllowedError' || secondName === 'AbortError') {
+            throw secondErr;
+          }
+          stream = await navigator.mediaDevices.getDisplayMedia({
+            video: videoConstraints,
+            audio: false,
+          });
+        }
       }
     } catch (err) {
       const name = err instanceof DOMException ? err.name : '';
@@ -1247,15 +1511,16 @@ export function App() {
                 connected = true;
                 clearWatchdog();
                 setPcStatus('sharing');
-                void tuneVideoSender(pc, preset);
-                if (pcTuneTimerRef.current !== null) {
-                  window.clearTimeout(pcTuneTimerRef.current);
-                }
-                pcTuneTimerRef.current = window.setTimeout(() => {
-                  if (pcCallRef.current === call) {
-                    void tuneVideoSender(pc, preset);
-                  }
-                }, 1500);
+                void tuneSenders(pc, preset);
+                clearTuneTimers();
+                [500, 2000, 5000].forEach((delay) => {
+                  const timer = window.setTimeout(() => {
+                    if (pcCallRef.current === call) {
+                      void tuneSenders(pc, preset);
+                    }
+                  }, delay);
+                  pcTuneTimersRef.current.push(timer);
+                });
                 void updateSenderRoute();
                 openControlChannel();
               }
@@ -1318,12 +1583,24 @@ export function App() {
   const toggleMute = () => {
     const nextMuted = !isMuted;
     setIsMuted(nextMuted);
-    if (videoRef.current) {
-      videoRef.current.muted = nextMuted;
+    isMutedRef.current = nextMuted;
+    const video = videoRef.current;
+    if (video) {
+      video.muted = nextMuted;
       if (!nextMuted) {
-        videoRef.current.play().catch(() => {});
+        video.volume = 1;
+        video
+          .play()
+          .then(() => setAutoplayBlocked(false))
+          .catch(() => {});
       }
     }
+  };
+
+  const cycleLatencyMode = () => {
+    setLatencyMode((prev) =>
+      prev === 'smooth' ? 'gaming' : prev === 'gaming' ? 'auto' : 'smooth',
+    );
   };
 
   const toggleFullscreen = () => {
@@ -1353,6 +1630,7 @@ export function App() {
           autoPlay
           playsInline
           disablePictureInPicture
+          disableRemotePlayback
           muted={isMuted}
           onLoadedData={(e) => {
             if (e.currentTarget.videoWidth > 0) setHasVideoFrame(true);
@@ -1363,7 +1641,11 @@ export function App() {
           onResize={(e) => {
             if (e.currentTarget.videoWidth > 0) setHasVideoFrame(true);
           }}
-          style={{ transform: 'translateZ(0)' }}
+          style={{
+            transform: 'translateZ(0)',
+            willChange: 'transform',
+            backfaceVisibility: 'hidden',
+          }}
           className={`h-full w-full ${fitMode === 'cover' ? 'object-cover' : 'object-contain'}`}
         />
 
@@ -1383,22 +1665,36 @@ export function App() {
           </div>
         )}
 
-        {hasVideoFrame && showStats && stats && (
-          <div className="fixed top-4 left-4 rounded-xl border border-white/15 bg-black/80 px-3 py-2 font-mono text-xs text-slate-200">
-            <span>
-              {stats.width > 0 ? `${stats.width}×${stats.height}` : 'Esperando vídeo'} · {stats.fps} fps · {stats.mbps} Mbps · {stats.route}
-            </span>
+        {hasVideoFrame && <TvStatsBadge callRef={tvCallRef} visible={showStats} />}
+
+        {hasVideoFrame && autoplayBlocked && (
+          <div className="fixed top-4 right-4 rounded-xl border border-amber-500/50 bg-amber-950/90 px-4 py-2.5 text-xs font-medium text-amber-200 sm:text-sm">
+            Pulsa OK en el mando o clic para activar el audio
           </div>
         )}
 
         {hasVideoFrame && (
-          <div className="fixed right-4 bottom-4 flex flex-wrap items-center justify-end gap-2 rounded-xl border border-white/15 bg-black/80 p-2">
+          <div
+            className={`fixed right-4 bottom-4 flex flex-wrap items-center justify-end gap-2 rounded-xl border border-white/15 bg-black/80 p-2 transition-opacity duration-300 ${
+              controlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
+            }`}
+          >
             <button
               type="button"
+              data-mute-toggle="true"
               onClick={toggleMute}
-              className="rounded-lg bg-white/10 px-3 py-2 text-xs font-medium text-white transition hover:bg-white/20 sm:text-sm"
+              className={`rounded-lg px-3 py-2 text-xs font-medium text-white transition sm:text-sm ${
+                isMuted ? 'bg-amber-600 hover:bg-amber-500' : 'bg-white/10 hover:bg-white/20'
+              }`}
             >
               {isMuted ? 'Activar sonido' : 'Silenciar'}
+            </button>
+            <button
+              type="button"
+              onClick={cycleLatencyMode}
+              className="rounded-lg bg-white/10 px-3 py-2 text-xs font-medium text-white transition hover:bg-white/20 sm:text-sm"
+            >
+              {LATENCY_LABELS[latencyMode]}
             </button>
             <button
               type="button"
@@ -1671,7 +1967,8 @@ export function App() {
               onChange={(e) => setCodecPref(e.target.value as CodecPref)}
               className="mt-1.5 w-full rounded-xl border border-slate-700 bg-[#0b0f17] px-3 py-2.5 text-sm text-white outline-none focus:border-slate-400 disabled:opacity-60"
             >
-              <option value="h264-baseline">H.264 Baseline (más compatible en Smart TV)</option>
+              <option value="h264-baseline">H.264 Baseline (confirmado en tu Smart TV)</option>
+              <option value="h264-high">H.264 High / Main (más nitidez en gaming)</option>
               <option value="auto">Automático (a veces da más FPS en PC/móvil)</option>
               <option value="vp8">VP8 (alternativa fluida si falla H.264)</option>
             </select>
@@ -1685,7 +1982,7 @@ export function App() {
                   onChange={(e) => setIncludeAudio(e.target.checked)}
                   className="h-4 w-4 accent-white"
                 />
-                Incluir audio (déjalo desmarcado para probar en TV)
+                Incluir audio estéreo 48 kHz (activado por defecto)
               </label>
 
               <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
@@ -1696,7 +1993,7 @@ export function App() {
                   onChange={(e) => setBoostSdp(e.target.checked)}
                   className="h-4 w-4 accent-white"
                 />
-                Forzar arranque de bitrate por SDP (solo PC/móvil; desmarcado para TV)
+                Forzar arranque rápido de bitrate por SDP (más nítido desde el seg 1)
               </label>
             </div>
 
@@ -1766,7 +2063,7 @@ export function App() {
           </div>
 
           <p className="mt-8 text-sm text-slate-400">
-            Para exprimir FPS, prueba 1080p · 60 fps Fluido o 720p · 60 fps con H.264 Baseline o Automático.
+            Para jugar en LAN: 1080p · 60 fps Gaming Ultra, H.264 High/Baseline y Buffer Gaming en la TV.
           </p>
         </section>
       </main>
